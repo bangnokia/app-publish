@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Sends an app's store texts and pictures to Google Play or App Store Connect.
+
+Usage: store-listing google|apple <app-id> <store folder>
+The folder has listing.json, google/*.png with feature.png and icon.png, apple/iphone/*.png and apple/ipad/*.png.
+Pictures already in the store are replaced. Nothing is submitted for review or made public.
+"""
+import base64, hashlib, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, utils
+
+if len(sys.argv) != 4 or sys.argv[1] not in ("google", "apple"):
+    sys.exit(__doc__)
+store, app_id, folder = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+shared = Path(os.environ.get("APP_PUBLISH_KEYS", Path.home() / ".config/app-publish")) / "shared"
+listing = json.loads((folder / "listing.json").read_text())
+locale = listing["locale"]
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+
+def jwt(head, body, sign):
+    text = b".".join(b64(json.dumps(part).encode()) for part in (head, body))
+    return (text + b"." + b64(sign(text))).decode()
+
+
+def http(method, url, data=None, headers=None):
+    if isinstance(data, (dict, list)):
+        data, headers = json.dumps(data).encode(), {"Content-Type": "application/json", **(headers or {})}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data, headers or {}, method=method), timeout=120) as r:
+            body = r.read()
+            return json.loads(body) if body.startswith(b"{") else {}
+    except urllib.error.HTTPError as error:
+        sys.exit(f"{method} {url.split('?')[0]} answered {error.code}: {error.read().decode()[:700]}")
+
+
+def google():
+    key, now = json.loads((shared / "play.json").read_text()), int(time.time())
+    private = serialization.load_pem_private_key(key["private_key"].encode(), None)
+    assertion = jwt({"alg": "RS256", "typ": "JWT"}, {
+        "iss": key["client_email"], "scope": "https://www.googleapis.com/auth/androidpublisher",
+        "aud": "https://oauth2.googleapis.com/token", "iat": now, "exp": now + 1800,
+    }, lambda text: private.sign(text, padding.PKCS1v15(), hashes.SHA256()))
+    token = http("POST", "https://oauth2.googleapis.com/token", urllib.parse.urlencode({
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion}).encode())["access_token"]
+    auth = {"Authorization": "Bearer " + token}
+    path = f"androidpublisher/v3/applications/{app_id}/edits"
+    base = "https://androidpublisher.googleapis.com/"
+    edit = http("POST", base + path, {}, auth)["id"]
+    text = listing["google"]
+    http("PUT", f"{base}{path}/{edit}/listings/{locale}", {"language": locale, "title": text["title"],
+         "shortDescription": text["short"], "fullDescription": listing["description"]}, auth)
+    http("PUT", f"{base}{path}/{edit}/details", {"defaultLanguage": locale, "contactEmail": text["contact"]["email"],
+         "contactWebsite": text["contact"]["website"]}, auth)
+    pictures = {"icon": [folder / "google/icon.png"], "featureGraphic": [folder / "google/feature.png"],
+                "phoneScreenshots": sorted((folder / "google").glob("[0-9]*.png"))}
+    for kind, files in pictures.items():
+        http("DELETE", f"{base}{path}/{edit}/listings/{locale}/{kind}", headers=auth)
+        for file in files:
+            http("POST", f"{base}upload/{path}/{edit}/listings/{locale}/{kind}?uploadType=media", file.read_bytes(),
+                 {"Content-Type": "image/png", **auth})
+        print(kind, len(files))
+    http("POST", f"{base}{path}/{edit}:commit", b"", auth)
+    print("Google Play listing saved")
+
+
+def apple():
+    now, root = int(time.time()), "https://api.appstoreconnect.apple.com/v1/"
+    private = serialization.load_pem_private_key((shared / "apple-key.p8").read_bytes(), None)
+
+    def sign(text):
+        r, s = utils.decode_dss_signature(private.sign(text, ec.ECDSA(hashes.SHA256())))
+        return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+    auth = {"Authorization": "Bearer " + jwt(
+        {"alg": "ES256", "kid": (shared / "apple-key-id.txt").read_text().strip(), "typ": "JWT"},
+        {"iss": (shared / "apple-issuer.txt").read_text().strip(), "iat": now, "exp": now + 1100, "aud": "appstoreconnect-v1"}, sign)}
+
+    def api(method, path, kind=None, id=None, attributes=None, **relations):
+        data = None
+        if kind:
+            data = {"data": {"type": kind, **({"id": id} if id else {}), "attributes": attributes or {}, "relationships": {
+                name: {"data": {"type": value[0], "id": value[1]}} for name, value in relations.items()}}}
+        return http(method, root + path, data, auth).get("data")
+
+    text = listing["apple"]
+    app = api("GET", f"apps/{text['id']}")
+    if app["attributes"]["bundleId"] != app_id:
+        sys.exit("listing.json names a different app")
+    version = next(v for v in api("GET", f"apps/{app['id']}/appStoreVersions") if v["attributes"]["appStoreState"]
+                   in ("PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED"))
+    build = max((b for b in api("GET", f"builds?filter[app]={app['id']}&filter[processingState]=VALID&limit=20")),
+                key=lambda b: b["attributes"]["uploadedDate"])
+    # The version shown in the store has to match the build.
+    api("PATCH", f"appStoreVersions/{version['id']}", "appStoreVersions", version["id"], {
+        "versionString": build["attributes"]["version"], "copyright": text["copyright"], "releaseType": "MANUAL"},
+        build=("builds", build["id"]))
+    print("Version", build["attributes"]["version"], "with its build")
+    words = next(x for x in api("GET", f"appStoreVersions/{version['id']}/appStoreVersionLocalizations")
+                 if x["attributes"]["locale"] == locale)
+    api("PATCH", f"appStoreVersionLocalizations/{words['id']}", "appStoreVersionLocalizations", words["id"], {
+        "description": listing["description"], "keywords": text["keywords"], "promotionalText": text["promo"],
+        "supportUrl": text["support"], "marketingUrl": text["marketing"]})
+    info = next(i for i in api("GET", f"apps/{app['id']}/appInfos") if i["attributes"]["appStoreState"] != "READY_FOR_SALE")
+    api("PATCH", f"appInfos/{info['id']}", "appInfos", info["id"], primaryCategory=("appCategories", text["category"]))
+    name = next(x for x in api("GET", f"appInfos/{info['id']}/appInfoLocalizations") if x["attributes"]["locale"] == locale)
+    api("PATCH", f"appInfoLocalizations/{name['id']}", "appInfoLocalizations", name["id"],
+        {"subtitle": text["subtitle"], "privacyPolicyUrl": text["privacy"]})
+    sets = {s["attributes"]["screenshotDisplayType"]: s["id"]
+            for s in api("GET", f"appStoreVersionLocalizations/{words['id']}/appScreenshotSets")}
+    for device, kind in (("iphone", "APP_IPHONE_67"), ("ipad", "APP_IPAD_PRO_3GEN_129")):
+        files = sorted((folder / "apple" / device).glob("*.png"))
+        if not files:
+            continue
+        group = sets.get(kind) or api("POST", "appScreenshotSets", "appScreenshotSets", None, {"screenshotDisplayType": kind},
+                                      appStoreVersionLocalization=("appStoreVersionLocalizations", words["id"]))["id"]
+        for old in api("GET", f"appScreenshotSets/{group}/appScreenshots"):
+            api("DELETE", f"appScreenshots/{old['id']}")
+        for file in files:
+            data = file.read_bytes()
+            shot = api("POST", "appScreenshots", "appScreenshots", None, {"fileName": file.name, "fileSize": len(data)},
+                       appScreenshotSet=("appScreenshotSets", group))
+            for part in shot["attributes"]["uploadOperations"]:
+                http(part["method"], part["url"], data[part["offset"]:part["offset"] + part["length"]],
+                     {h["name"]: h["value"] for h in part["requestHeaders"]})
+            api("PATCH", f"appScreenshots/{shot['id']}", "appScreenshots", shot["id"],
+                {"uploaded": True, "sourceFileChecksum": hashlib.md5(data).hexdigest()})
+        print(device, len(files))
+    print("App Store listing saved")
+
+
+google() if store == "google" else apple()

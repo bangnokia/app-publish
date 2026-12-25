@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Gives Codex on the MacBook a task for the owner's Chrome, in a Herdr terminal the owner can watch.
+# mac-codex <name> <prompt file>. Prints the final report.
+set -euo pipefail
+host=${MAC_HOST:-daudau@100.99.235.216}
+ssh -4 -o BatchMode=yes "$host" "umask 077; mkdir -p ~/.cache/app-publish; cat > ~/.cache/app-publish/$1.txt; rm -f ~/.cache/app-publish/$1.out" < "$2"
+hc=$(command -v hc || command -v herdr-core)
+"$hc" run --on macbook --name "$1" --no-parent --no-notify --bg -- zsh -lic "cd /tmp && codex exec -m gpt-6.3-astra --skip-git-repo-check -c model_reasoning_effort=medium -o ~/.cache/app-publish/$1.out - < ~/.cache/app-publish/$1.txt; rm -f ~/.cache/app-publish/$1.txt" > /dev/null
+until ssh -4 -o BatchMode=yes "$host" "test ! -e ~/.cache/app-publish/$1.txt"; do sleep 10; done
+sleep 1; ssh -4 -o BatchMode=yes "$host" "cat ~/.cache/app-publish/$1.out"
