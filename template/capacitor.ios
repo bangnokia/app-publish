@@ -1,0 +1,10 @@
+      node: '24'
+      ipa: build/ios/*.ipa
+      # ExportOptions.plist names the App Store profile and the team.
+      build: |
+        corepack enable && pnpm install --frozen-lockfile
+        pnpm build && pnpm exec cap sync ios
+        xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Release \
+          -destination 'generic/platform=iOS' -archivePath build/App.xcarchive archive
+        xcodebuild -exportArchive -archivePath build/App.xcarchive \
+          -exportOptionsPlist ios/App/ExportOptions.plist -exportPath build/ios

@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Sets up an app for the shared store workflows. See README.md.
+set -euo pipefail
+umask 077
+kit=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+keys=${APP_PUBLISH_KEYS:-$HOME/.config/app-publish}
+remote=${APP_PUBLISH_REPO:-bangnokia/app-publish}
+usage() { echo "Usage: app-publish new <app-id> <mygo|flutter|capacitor> <repo folder>
+       app-publish check <app-id>
+       app-publish secrets <app-id> <owner/repo>" >&2; exit 2; }
+fail() { echo "$*" >&2; exit 1; }
+[ $# -ge 2 ] || usage
+command=$1 id=$2 app="$keys/apps/$2"
+[[ $id =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]] || fail "Not a valid app ID: $id"
+
+# secret name | file | platform. Shared files serve every app.
+list() {
+  cat <<LIST
+PLAY_SERVICE_ACCOUNT|$keys/shared/play.json|android
+ANDROID_KEYSTORE_BASE64|$app/upload.jks|android
+ANDROID_KEYSTORE_PASSWORD|$app/upload-password.txt|android
+APP_STORE_CONNECT_KEY_P8|$keys/shared/apple-key.p8|ios
+APP_STORE_CONNECT_KEY_ID|$keys/shared/apple-key-id.txt|ios
+APP_STORE_CONNECT_ISSUER_ID|$keys/shared/apple-issuer.txt|ios
+IOS_DISTRIBUTION_P12_BASE64|$keys/shared/apple-distribution.p12|ios
+IOS_DISTRIBUTION_P12_PASSWORD|$keys/shared/apple-distribution-password.txt|ios
+IOS_APP_STORE_PROFILE_BASE64|$app/apple.mobileprovision|ios
+BUILD_ENV|$app/build.env|optional
+LIST
+}
+
+case $command in
+  new)
+    [ $# = 4 ] || usage
+    kind=$3 repo=$4 out="$4/.github/workflows/store.yml"
+    [ -f "$kit/template/$kind.android" ] || usage
+    [ -d "$repo" ] || fail "No such folder: $repo"
+    [ ! -e "$out" ] || fail "$out already exists"
+    mkdir -p "$keys/shared" "$app" "$(dirname "$out")"
+    # Never replace an upload key. Google Play only accepts the one it knows.
+    if [ ! -e "$app/upload.jks" ]; then
+      openssl rand -hex 24 | tr -d '\n' > "$app/upload-password.txt"
+      PASSWORD=$(cat "$app/upload-password.txt") keytool -genkeypair -keystore "$app/upload.jks" -storetype PKCS12 \
+        -storepass:env PASSWORD -alias upload -keyalg RSA -keysize 4096 -validity 10950 -dname "CN=$id" 2> /dev/null
+    fi
+    (umask 022; sed -e "/^@ANDROID@$/{r $kit/template/$kind.android" -e 'd}' -e "/^@IOS@$/{r $kit/template/$kind.ios" -e 'd}' \
+      -e "s|@KIT@|$remote|; s|@APP_ID@|$id|" "$kit/template/store.yml" > "$out")
+    echo "Wrote $out. Check its build commands."
+    echo "Keys for this app are in $app. Back them up."
+    ;;
+  check)
+    list | while IFS='|' read -r name file platform; do
+      [ -s "$file" ] && state=ready || state=MISSING
+      [ "$platform$state" = optionalMISSING ] && state=unused
+      printf '%-9s %-8s %-31s %s\n' "$state" "$platform" "$name" "$file"
+    done
+    ;;
+  secrets)
+    [ $# = 3 ] || usage
+    list | while IFS='|' read -r name file platform; do
+      [ -s "$file" ] || { echo "skipped $name"; continue; }
+      case $name in
+        *_BASE64) base64 -w0 "$file" ;;
+        *_ID|*_PASSWORD) tr -d '\r\n' < "$file" ;;
+        *) cat "$file" ;;
+      esac | gh secret set "$name" -R "$3"
+    done
+    ;;
+  *) usage ;;
+esac

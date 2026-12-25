@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Registers an app ID with Apple if needed and saves its App Store profile.
+
+Usage: apple-profile <app-id> <app name>
+Uses the shared API key and distribution certificate. Never creates or revokes certificates.
+"""
+import base64, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+if len(sys.argv) != 3 or not re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", sys.argv[1]):
+    sys.exit(__doc__)
+app_id, app_name = sys.argv[1:]
+keys = Path(os.environ.get("APP_PUBLISH_KEYS", Path.home() / ".config/app-publish"))
+shared = keys / "shared"
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+
+def token():
+    now = int(time.time())
+    head = {"alg": "ES256", "kid": (shared / "apple-key-id.txt").read_text().strip(), "typ": "JWT"}
+    body = {"iss": (shared / "apple-issuer.txt").read_text().strip(), "iat": now, "exp": now + 600, "aud": "appstoreconnect-v1"}
+    text = b".".join(b64(json.dumps(part).encode()) for part in (head, body))
+    key = serialization.load_pem_private_key((shared / "apple-key.p8").read_bytes(), None)
+    r, s = utils.decode_dss_signature(key.sign(text, ec.ECDSA(hashes.SHA256())))
+    return (text + b"." + b64(r.to_bytes(32, "big") + s.to_bytes(32, "big"))).decode()
+
+
+bearer = token()
+
+
+def call(path, data=None, **query):
+    url = "https://api.appstoreconnect.apple.com/v1/" + path + ("?" + urllib.parse.urlencode(query) if query else "")
+    request = urllib.request.Request(url, json.dumps({"data": data}).encode() if data else None,
+                                     {"Authorization": "Bearer " + bearer, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)["data"]
+    except urllib.error.HTTPError as error:
+        try:
+            details = "; ".join(e.get("detail") or e["title"] for e in json.load(error)["errors"])
+        except Exception:
+            details = ""
+        sys.exit(f"Apple answered {error.code} for {path}: {details}")
+
+
+p12 = subprocess.run(["openssl", "pkcs12", "-legacy", "-in", shared / "apple-distribution.p12", "-nokeys", "-passin",
+                      f"file:{shared / 'apple-distribution-password.txt'}"], capture_output=True, text=True, check=True).stdout
+serial = subprocess.run(["openssl", "x509", "-noout", "-serial"], input=p12, capture_output=True, text=True,
+                        check=True).stdout.strip().split("=")[1].lstrip("0").upper()
+certificate = next((c for c in call("certificates", limit=200)
+                    if c["attributes"]["serialNumber"].lstrip("0").upper() == serial), None)
+if not certificate:
+    sys.exit("Apple does not list the shared distribution certificate. Is this key from the same team?")
+print("Certificate:", certificate["attributes"]["name"], "until", certificate["attributes"]["expirationDate"][:10])
+
+# The filter also matches longer IDs, so compare exactly.
+bundle = next((b for b in call("bundleIds", limit=200, **{"filter[identifier]": app_id})
+               if b["attributes"]["identifier"] == app_id), None)
+if bundle:
+    print("App ID already registered:", app_id)
+else:
+    bundle = call("bundleIds", {"type": "bundleIds", "attributes": {"identifier": app_id, "name": app_name, "platform": "IOS"}})
+    print("Registered app ID:", app_id)
+
+out = keys / "apps" / app_id / "apple.mobileprovision"
+if out.exists():
+    sys.exit(f"{out} already exists. Move it away to make a new one.")
+profile = call("profiles", {
+    "type": "profiles",
+    "attributes": {"name": f"{app_name} App Store {time.strftime('%Y-%m-%d')}", "profileType": "IOS_APP_STORE"},
+    "relationships": {"bundleId": {"data": {"type": "bundleIds", "id": bundle["id"]}},
+                      "certificates": {"data": [{"type": "certificates", "id": certificate["id"]}]}},
+})
+out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+out.write_bytes(base64.b64decode(profile["attributes"]["profileContent"]))
+out.chmod(0o600)
+print("Saved profile:", profile["attributes"]["name"], "until", profile["attributes"]["expirationDate"][:10])
+apps = [a["attributes"]["name"] for a in call("apps", **{"filter[bundleId]": app_id})]
+print("App page:", apps[0] if apps else "not created yet")

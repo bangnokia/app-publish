@@ -1,0 +1,6 @@
+      go_mod: go.mod
+      node: '24'
+      aab: build/android/*.aab
+      build: |
+        export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+        go tool mygo build -platform android

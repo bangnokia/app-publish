@@ -1,0 +1,4 @@
+      go_mod: go.mod
+      node: '24'
+      ipa: build/ios-arm64/*.ipa
+      build: go tool mygo build -platform ios

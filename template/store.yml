@@ -1,0 +1,45 @@
+name: Publish to stores
+# Run it from GitHub: Actions → Publish to stores → Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      platform: { type: choice, options: [android, ios], default: android }
+      track:
+        description: Google Play track. "none" only makes the signed file.
+        type: choice
+        options: [none, internal, alpha, beta, production]
+        default: internal
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    if: inputs.platform == 'android'
+    uses: @KIT@/.github/workflows/android.yml@main
+    with:
+      app_id: @APP_ID@
+      track: ${{ inputs.track }}
+      # Use draft until Google has reviewed the app once, then completed.
+      status: draft
+@ANDROID@
+    secrets:
+      PLAY_SERVICE_ACCOUNT: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      BUILD_ENV: ${{ secrets.BUILD_ENV }}
+
+  ios:
+    if: inputs.platform == 'ios'
+    uses: @KIT@/.github/workflows/ios.yml@main
+    with:
+      app_id: @APP_ID@
+@IOS@
+    secrets:
+      APP_STORE_CONNECT_KEY_P8: ${{ secrets.APP_STORE_CONNECT_KEY_P8 }}
+      APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+      APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+      IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
+      IOS_DISTRIBUTION_P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+      IOS_APP_STORE_PROFILE_BASE64: ${{ secrets.IOS_APP_STORE_PROFILE_BASE64 }}
+      BUILD_ENV: ${{ secrets.BUILD_ENV }}

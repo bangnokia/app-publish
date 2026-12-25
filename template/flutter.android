@@ -1,0 +1,3 @@
+      flutter: stable
+      aab: build/app/outputs/bundle/release/*.aab
+      build: flutter build appbundle --release

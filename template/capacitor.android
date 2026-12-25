@@ -1,0 +1,7 @@
+      node: '24'
+      java: '21'
+      aab: android/app/build/outputs/bundle/release/*.aab
+      build: |
+        corepack enable && pnpm install --frozen-lockfile
+        pnpm build && pnpm exec cap sync android
+        cd android && ./gradlew bundleRelease

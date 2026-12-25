@@ -1,0 +1,127 @@
+name: Android to Google Play
+# Shared by every app. The app says how to build; this signs and uploads.
+on:
+  workflow_call:
+    inputs:
+      app_id: { type: string, required: true, description: Permanent package name }
+      build: { type: string, required: true, description: Shell commands that make the .aab }
+      aab: { type: string, required: true, description: Path of the .aab. A glob must match one file }
+      track: { type: string, default: internal, description: "none, internal, alpha, beta or production" }
+      status: { type: string, default: completed, description: "completed, or draft until Google has reviewed the app" }
+      listing: { type: string, default: '', description: Folder with store texts and images in fastlane layout }
+      node: { type: string, default: '' }
+      go_mod: { type: string, default: '' }
+      flutter: { type: string, default: '' }
+      java: { type: string, default: '17' }
+    secrets:
+      PLAY_SERVICE_ACCOUNT: { required: false }
+      ANDROID_KEYSTORE_BASE64: { required: true }
+      ANDROID_KEYSTORE_PASSWORD: { required: true }
+      BUILD_ENV: { required: false }
+
+permissions:
+  contents: read
+
+concurrency:
+  group: play-${{ inputs.app_id }}
+  cancel-in-progress: false
+
+jobs:
+  # App code and its dependencies run here, without any signing or store key.
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: inputs.node != ''
+        with:
+          node-version: ${{ inputs.node }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: inputs.go_mod != ''
+        with:
+          go-version-file: ${{ inputs.go_mod }}
+      - name: Install Flutter
+        if: inputs.flutter != ''
+        env:
+          VERSION: ${{ inputs.flutter }}
+        run: |
+          git clone --quiet --depth 1 --branch "$VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Load the app's build settings
+        env:
+          BUILD_ENV: ${{ secrets.BUILD_ENV }}
+        run: printf '%s\n' "$BUILD_ENV" >> "$GITHUB_ENV"
+      - name: Build
+        run: ${{ inputs.build }}
+      - name: Find the bundle
+        env:
+          AAB: ${{ inputs.aab }}
+        run: |
+          mapfile -t files < <(compgen -G "$AAB")
+          [ "${#files[@]}" = 1 ] || { echo "Expected one .aab at $AAB, found ${#files[@]}"; exit 1; }
+          cp "${files[0]}" "$RUNNER_TEMP/app.aab"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-aab
+          path: ${{ runner.temp }}/app.aab
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-aab
+      - name: Sign with the upload key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          store=$(mktemp)
+          trap 'rm -f "$store"' EXIT
+          printf '%s' "$KEYSTORE" | base64 -d > "$store"
+          # Frameworks often sign with a debug key, which Google Play refuses.
+          zip -q -d app.aab 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' 'META-INF/MANIFEST.MF' || [ $? = 12 ]
+          jarsigner -keystore "$store" -storepass:env PASSWORD -digestalg SHA-256 -sigalg SHA256withRSA app.aab upload > /dev/null
+          jarsigner -verify app.aab | grep -q 'jar verified'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-aab
+          path: app.aab
+          retention-days: 14
+      - name: Upload to Google Play
+        if: inputs.track != 'none'
+        env:
+          ACCOUNT: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
+          APP_ID: ${{ inputs.app_id }}
+          TRACK: ${{ inputs.track }}
+          STATUS: ${{ inputs.status }}
+          LISTING: ${{ inputs.listing }}
+        run: |
+          umask 077
+          [ -n "$ACCOUNT" ] || { echo "The PLAY_SERVICE_ACCOUNT secret is missing"; exit 1; }
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$ACCOUNT" > "$key"
+          gem install fastlane -v 2.243.0 --no-document --user-install
+          PATH="$(ruby -e 'puts Gem.user_dir')/bin:$PATH"
+          args=(--aab app.aab --package_name "$APP_ID" --track "$TRACK" --release_status "$STATUS" --json_key "$key" --skip_upload_apk true)
+          if [ -n "$LISTING" ]; then
+            args+=(--metadata_path "$LISTING")
+          else
+            args+=(--skip_upload_metadata true --skip_upload_changelogs true --skip_upload_images true --skip_upload_screenshots true)
+          fi
+          fastlane supply "${args[@]}"

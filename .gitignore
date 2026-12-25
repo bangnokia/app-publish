@@ -1,0 +1,13 @@
+# Keys belong in ~/.config/app-publish, never here.
+*.p8
+*.p12
+*.jks
+*.keystore
+*.key
+*.pem
+*.cer
+*.mobileprovision
+*.json
+*.env
+.env*
+*password*

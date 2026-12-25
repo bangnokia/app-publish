@@ -1,0 +1,4 @@
+      flutter: stable
+      ipa: build/ios/ipa/*.ipa
+      # ExportOptions.plist names the App Store profile and the team.
+      build: flutter build ipa --release --export-options-plist=ios/ExportOptions.plist
