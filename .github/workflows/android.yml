@@ -8,7 +8,6 @@ on:
       aab: { type: string, required: true, description: Path of the .aab. A glob must match one file }
       track: { type: string, default: internal, description: "none, internal, alpha, beta or production" }
       status: { type: string, default: completed, description: "completed, or draft until Google has reviewed the app" }
-      listing: { type: string, default: '', description: Folder with store texts and images in fastlane layout }
       node: { type: string, default: '' }
       go_mod: { type: string, default: '' }
       flutter: { type: string, default: '' }
@@ -102,26 +101,19 @@ jobs:
           name: signed-aab
           path: app.aab
           retention-days: 14
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.track != 'none'
+        with:
+          repository: bangnokia/app-publish
+          path: .app-publish
+          persist-credentials: false
       - name: Upload to Google Play
         if: inputs.track != 'none'
         env:
-          ACCOUNT: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
+          PLAY_SERVICE_ACCOUNT: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
           APP_ID: ${{ inputs.app_id }}
           TRACK: ${{ inputs.track }}
           STATUS: ${{ inputs.status }}
-          LISTING: ${{ inputs.listing }}
         run: |
-          umask 077
-          [ -n "$ACCOUNT" ] || { echo "The PLAY_SERVICE_ACCOUNT secret is missing"; exit 1; }
-          key=$(mktemp)
-          trap 'rm -f "$key"' EXIT
-          printf '%s' "$ACCOUNT" > "$key"
-          gem install fastlane -v 2.243.0 --no-document --user-install
-          PATH="$(ruby -e 'puts Gem.user_dir')/bin:$PATH"
-          args=(--aab app.aab --package_name "$APP_ID" --track "$TRACK" --release_status "$STATUS" --json_key "$key" --skip_upload_apk true)
-          if [ -n "$LISTING" ]; then
-            args+=(--metadata_path "$LISTING")
-          else
-            args+=(--skip_upload_metadata true --skip_upload_changelogs true --skip_upload_images true --skip_upload_screenshots true)
-          fi
-          fastlane supply "${args[@]}"
+          python3 -c 'import cryptography' 2> /dev/null || pip install --quiet --break-system-packages cryptography
+          .app-publish/play-upload "$APP_ID" app.aab "$TRACK" "$STATUS"

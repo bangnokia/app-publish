@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Uploads a signed .aab to a Google Play track.
+
+Usage: play-upload <app-id> <file.aab> <track> <completed|draft>
+The service account's JSON key is read from PLAY_SERVICE_ACCOUNT.
+"""
+import base64, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+if len(sys.argv) != 5 or sys.argv[4] not in ("completed", "draft"):
+    sys.exit(__doc__)
+app_id, bundle, track, status = sys.argv[1:]
+key, now = json.loads(os.environ["PLAY_SERVICE_ACCOUNT"]), int(time.time())
+base = "https://androidpublisher.googleapis.com/"
+path = f"androidpublisher/v3/applications/{app_id}/edits"
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+
+def http(method, url, data=None, kind="application/json", headers=None):
+    request = urllib.request.Request(url, data, {"Content-Type": kind, **(headers or {})}, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        sys.exit(f"Google answered {error.code}: {error.read().decode()[:700]}")
+
+
+text = b".".join(b64(json.dumps(part).encode()) for part in ({"alg": "RS256", "typ": "JWT"}, {
+    "iss": key["client_email"], "scope": "https://www.googleapis.com/auth/androidpublisher",
+    "aud": "https://oauth2.googleapis.com/token", "iat": now, "exp": now + 3000}))
+signature = serialization.load_pem_private_key(key["private_key"].encode(), None).sign(text, padding.PKCS1v15(), hashes.SHA256())
+form = urllib.parse.urlencode({"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                               "assertion": (text + b"." + b64(signature)).decode()}).encode()
+token = http("POST", "https://oauth2.googleapis.com/token", form, "application/x-www-form-urlencoded")["access_token"]
+auth = {"Authorization": "Bearer " + token}
+edit = http("POST", base + path, b"{}", headers=auth)["id"]
+with open(bundle, "rb") as file:
+    code = http("POST", f"{base}upload/{path}/{edit}/bundles?uploadType=media", file.read(), "application/octet-stream", auth)["versionCode"]
+release = {"track": track, "releases": [{"versionCodes": [str(code)], "status": status}]}
+http("PUT", f"{base}{path}/{edit}/tracks/{track}", json.dumps(release).encode(), headers=auth)
+http("POST", f"{base}{path}/{edit}:commit", b"", headers=auth)
+print(f"Version {code} is on the {track} track as {status}")

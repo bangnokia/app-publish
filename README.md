@@ -47,10 +47,10 @@ In the app's GitHub repository: **Actions → Publish to stores → Run workflow
 
 1. First Android release: choose track `none`, download `signed-aab` and upload it in Play Console.
 2. After that choose `internal`, `alpha`, `beta` or `production`.
-3. Once Google has reviewed the app, change `status: draft` to `completed` in its `store.yml`.
+3. Once Google has approved the app, change `status: draft` to `completed` in its `store.yml`.
 4. iPhone builds go to TestFlight. Submit them for review in App Store Connect.
 
-To send store texts too, add `listing: <folder>` in [fastlane's layout](https://docs.fastlane.tools/actions/supply/).
+Store texts and pictures: `./store-listing google|apple <app-id> <store folder>`. See the script for the folder layout.
 
 ## Notes
 
