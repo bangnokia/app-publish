@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Signs an unsigned iPhone app with the distribution certificate and its App Store profile, and packs it as an .ipa.
+# ios-sign <App.app> <out.ipa>. Reads APP_ID, P12 and PROFILE (both base64) and P12_PASSWORD. Runs on a Mac.
+# The app may do what its profile allows: the capabilities switched on for its app ID.
+set -euo pipefail
+umask 077
+if [ $# != 2 ] || [ ! -d "$1" ]; then
+  echo "Usage: ios-sign <App.app> <out.ipa>" >&2
+  exit 2
+fi
+app=$1 out=$2
+fail() { echo "ios-sign: $*" >&2; exit 1; }
+work=$(mktemp -d)
+keychain="$work/signing.keychain-db"
+before=$(security list-keychains -d user | tr -d '"' | xargs)
+cleanup() {
+  # shellcheck disable=SC2086
+  security list-keychains -d user -s $before > /dev/null 2>&1 || true
+  security delete-keychain "$keychain" 2> /dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+printf '%s' "$PROFILE" | base64 --decode > "$work/profile.mobileprovision"
+security cms -D -i "$work/profile.mobileprovision" > "$work/profile.plist"
+allowed=$(plutil -extract Entitlements.application-identifier raw "$work/profile.plist")
+team=${allowed%%.*}
+[ "${allowed#*.}" = "$APP_ID" ] || fail "the profile is for ${allowed#*.}, not $APP_ID"
+built=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
+[ "$built" = "$APP_ID" ] || fail "built $built, expected $APP_ID"
+# Extensions and watch apps each need a profile of their own.
+for inside in PlugIns Extensions Watch AppClips; do
+  [ ! -e "$app/$inside" ] || fail "the app has $inside, which this can't sign yet. Leave \"unsigned\" out and sign in the build."
+done
+plutil -extract Entitlements xml1 -o "$work/entitlements.plist" "$work/profile.plist"
+# A profile allows "team.*" where the app must name itself.
+sed -i '' "s|<string>$team\\.\\*</string>|<string>$team.$APP_ID</string>|" "$work/entitlements.plist"
+! grep -q '\*</string>' "$work/entitlements.plist" ||
+  fail "the profile allows a list this can't fill in, such as associated domains. Leave \"unsigned\" out and sign in the build."
+
+password=$(openssl rand -hex 24)
+security create-keychain -p "$password" "$keychain"
+security set-keychain-settings -lut 3600 "$keychain"
+security unlock-keychain -p "$password" "$keychain"
+printf '%s' "$P12" | base64 --decode > "$work/distribution.p12"
+security import "$work/distribution.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security > /dev/null
+rm "$work/distribution.p12"
+security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+# shellcheck disable=SC2086
+security list-keychains -d user -s "$keychain" $before
+identity=$(security find-certificate -a -Z "$keychain" | awk '/^SHA-1 hash:/ { print $NF; exit }')
+[ -n "$identity" ] || fail "the certificate file holds no certificate"
+
+cp "$work/profile.mobileprovision" "$app/embedded.mobileprovision"
+rm -rf "$app/_CodeSignature"
+# Inner code first, the app last.
+if [ -d "$app/Frameworks" ]; then
+  find "$app/Frameworks" -depth \( -name '*.framework' -o -name '*.dylib' \) -print0 |
+    while IFS= read -r -d '' item; do
+      codesign --force --sign "$identity" --keychain "$keychain" "$item"
+    done
+fi
+codesign --force --sign "$identity" --keychain "$keychain" --entitlements "$work/entitlements.plist" "$app"
+codesign --verify --strict "$app"
+mkdir "$work/Payload"
+cp -R "$app" "$work/Payload/"
+(cd "$work" && zip -qry app.ipa Payload)
+mkdir -p "$(dirname "$out")"
+mv "$work/app.ipa" "$out"
+echo "Signed $APP_ID for team $team: $out"

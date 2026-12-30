@@ -12,6 +12,7 @@ on:
       go_mod: { type: string, default: '' }
       flutter: { type: string, default: '' }
       java: { type: string, default: '17' }
+      kit_ref: { type: string, default: '', description: Commit of app-publish to upload with. Pin it to the commit this workflow is called at }
     secrets:
       PLAY_SERVICE_ACCOUNT: { required: false }
       ANDROID_KEYSTORE_BASE64: { required: true }
@@ -105,6 +106,7 @@ jobs:
         if: inputs.track != 'none'
         with:
           repository: bangnokia/app-publish
+          ref: ${{ inputs.kit_ref }}
           path: .app-publish
           persist-credentials: false
       - name: Upload to Google Play

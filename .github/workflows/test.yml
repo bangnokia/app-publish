@@ -1,0 +1,154 @@
+name: Test
+# Checks this repository itself. No real key or store is used: the keys are made up for each run.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  commands:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the shell scripts
+        run: shellcheck app-publish mac-codex ios-sign
+      - name: Run the commands against fake stores and the stores' own API descriptions
+        run: |
+          python3 -c 'import cryptography' 2> /dev/null || pip install --quiet --break-system-packages cryptography
+          python3 -m unittest discover tests
+
+  # Throwaway signing material, so the shared workflows below run for real up to the upload.
+  keys:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      keystore: ${{ steps.make.outputs.keystore }}
+      p12: ${{ steps.make.outputs.p12 }}
+      profile_signed: ${{ steps.make.outputs.profile_signed }}
+      profile_unsigned: ${{ steps.make.outputs.profile_unsigned }}
+    steps:
+      - id: make
+        run: |
+          keytool -genkeypair -keystore upload.jks -storetype PKCS12 -storepass throwaway -alias upload -keyalg RSA -keysize 2048 \
+            -validity 2 -dname CN=test 2> /dev/null
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 2 -subj '/CN=Apple Distribution: Test (TEAM123456)' \
+            -addext 'basicConstraints=critical,CA:FALSE' -addext 'keyUsage=critical,digitalSignature' \
+            -addext 'extendedKeyUsage=critical,codeSigning' 2> /dev/null
+          openssl pkcs12 -export -legacy -inkey key.pem -in cert.pem -name 'Test Distribution' -passout pass:throwaway -out test.p12
+          profile() {
+            cat > profile.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+            <key>Name</key><string>Test</string>
+            <key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>
+            <key>ExpirationDate</key><date>2099-01-01T00:00:00Z</date>
+            <key>Entitlements</key><dict>
+              <key>application-identifier</key><string>TEAM123456.$1</string>
+              <key>com.apple.developer.team-identifier</key><string>TEAM123456</string>
+              <key>get-task-allow</key><false/>
+              <key>keychain-access-groups</key><array><string>TEAM123456.*</string></array>
+            </dict>
+          </dict></plist>
+          PLIST
+            openssl smime -sign -binary -nodetach -outform der -in profile.plist -signer cert.pem -inkey key.pem | base64 -w0
+          }
+          {
+            echo "keystore=$(base64 -w0 upload.jks)"
+            echo "p12=$(base64 -w0 test.p12)"
+            echo "profile_signed=$(profile app.example.signed)"
+            echo "profile_unsigned=$(profile app.example.unsigned)"
+          } >> "$GITHUB_OUTPUT"
+
+  android:
+    needs: keys
+    uses: ./.github/workflows/android.yml
+    with:
+      app_id: app.example.android
+      track: none
+      kit_ref: ${{ github.sha }}
+      aab: out/*.aab
+      build: |
+        mkdir out
+        echo test > file.txt
+        zip -q out/app.aab file.txt
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ needs.keys.outputs.keystore }}
+      ANDROID_KEYSTORE_PASSWORD: throwaway
+
+  # The way apps build today: the app signs its own .ipa.
+  ios-signed-by-the-app:
+    needs: keys
+    uses: ./.github/workflows/ios.yml
+    with:
+      app_id: app.example.signed
+      upload: false
+      ipa: out/*.ipa
+      build: |
+        mkdir -p out Payload/App.app
+        plutil -create xml1 Payload/App.app/Info.plist
+        plutil -insert CFBundleIdentifier -string app.example.signed Payload/App.app/Info.plist
+        zip -qr out/App.ipa Payload
+    secrets:
+      APP_STORE_CONNECT_KEY_P8: unused
+      APP_STORE_CONNECT_KEY_ID: unused
+      APP_STORE_CONNECT_ISSUER_ID: unused
+      IOS_DISTRIBUTION_P12_BASE64: ${{ needs.keys.outputs.p12 }}
+      IOS_DISTRIBUTION_P12_PASSWORD: throwaway
+      IOS_APP_STORE_PROFILE_BASE64: ${{ needs.keys.outputs.profile_signed }}
+
+  # The safer way: the app builds without keys and a separate job signs.
+  ios-signed-apart:
+    needs: keys
+    uses: ./.github/workflows/ios.yml
+    with:
+      app_id: app.example.unsigned
+      upload: false
+      kit_ref: ${{ github.sha }}
+      unsigned: out/*.xcarchive
+      build: |
+        app=out/Test.xcarchive/Products/Applications/Test.app
+        mkdir -p "$app/Frameworks"
+        echo 'int main(void) { return 0; }' > main.c
+        echo 'int helper(void) { return 1; }' > helper.c
+        xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -o "$app/Test" main.c
+        xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -dynamiclib -o "$app/Frameworks/helper.dylib" helper.c
+        plutil -create xml1 "$app/Info.plist"
+        plutil -insert CFBundleIdentifier -string app.example.unsigned "$app/Info.plist"
+        plutil -insert CFBundleExecutable -string Test "$app/Info.plist"
+    secrets:
+      APP_STORE_CONNECT_KEY_P8: unused
+      APP_STORE_CONNECT_KEY_ID: unused
+      APP_STORE_CONNECT_ISSUER_ID: unused
+      IOS_DISTRIBUTION_P12_BASE64: ${{ needs.keys.outputs.p12 }}
+      IOS_DISTRIBUTION_P12_PASSWORD: throwaway
+      IOS_APP_STORE_PROFILE_BASE64: ${{ needs.keys.outputs.profile_unsigned }}
+
+  ios-signature:
+    needs: ios-signed-apart
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-ipa
+      - name: Check what the signing job made
+        run: |
+          unzip -q app.ipa
+          app=Payload/App.app
+          codesign --verify --strict "$app"
+          codesign --verify --strict "$app/Frameworks/helper.dylib"
+          codesign -d --entitlements - --xml "$app" > entitlements.plist
+          [ "$(plutil -extract application-identifier raw entitlements.plist)" = TEAM123456.app.example.unsigned ]
+          [ "$(plutil -extract keychain-access-groups.0 raw entitlements.plist)" = TEAM123456.app.example.unsigned ]
+          security cms -D -i "$app/embedded.mobileprovision" | grep -q TEAM123456.app.example.unsigned
+          codesign -dvv "$app" 2>&1 | grep -q 'Authority=Apple Distribution: Test (TEAM123456)'

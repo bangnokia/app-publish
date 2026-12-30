@@ -1,4 +1,6 @@
       flutter: stable
       ipa: build/ios/ipa/*.ipa
       # ExportOptions.plist names the App Store profile and the team.
+      # To build without any key beside the app's code, use "flutter build ipa --release --no-codesign"
+      # and replace "ipa" with: unsigned: build/ios/archive/Runner.xcarchive
       build: flutter build ipa --release --export-options-plist=ios/ExportOptions.plist
