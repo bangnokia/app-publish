@@ -1,10 +1,31 @@
 #!/usr/bin/env bash
 # Gives Codex on the MacBook a task for the owner's Chrome, in a Herdr terminal the owner can watch.
-# mac-codex <name> <prompt file>. Prints the final report.
+# mac-codex <name> <prompt file> [minutes]. Prints the final report.
+# The job is stopped after its time limit, 30 minutes unless you give another or set MAC_CODEX_MINUTES. Then it exits 124.
 set -euo pipefail
+[ $# -ge 2 ] && [ $# -le 3 ] && [[ $1 =~ ^[A-Za-z0-9._-]+$ ]] && [ -f "$2" ] ||
+  { echo "Usage: mac-codex <name of letters, digits, . _ -> <prompt file> [minutes]" >&2; exit 2; }
+minutes=${3:-${MAC_CODEX_MINUTES:-30}}
+[[ $minutes =~ ^[1-9][0-9]*$ ]] || { echo "mac-codex: the time limit is a whole number of minutes" >&2; exit 2; }
+limit=${MAC_CODEX_SECONDS:-$((minutes * 60))} # MAC_CODEX_SECONDS and MAC_CODEX_POLL are for the tests.
 host=${MAC_HOST:-daudau@100.99.235.216}
-ssh -4 -o BatchMode=yes "$host" "umask 077; mkdir -p ~/.cache/app-publish; cat > ~/.cache/app-publish/$1.txt; rm -f ~/.cache/app-publish/$1.out" < "$2"
+# A lost connection ends the call instead of hanging it.
+mac() { ssh -4 -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$host" "$@"; }
+mac "umask 077; mkdir -p ~/.cache/app-publish; cat > ~/.cache/app-publish/$1.txt; rm -f ~/.cache/app-publish/$1.out" < "$2"
 hc=$(command -v hc || command -v herdr-core)
-"$hc" run --on macbook --name "$1" --no-parent --no-notify --bg -- zsh -lic "cd /tmp && codex exec -m gpt-6.3-astra --skip-git-repo-check -c model_reasoning_effort=medium -o ~/.cache/app-publish/$1.out - < ~/.cache/app-publish/$1.txt; rm -f ~/.cache/app-publish/$1.txt" > /dev/null
-until ssh -4 -o BatchMode=yes "$host" "test ! -e ~/.cache/app-publish/$1.txt"; do sleep 10; done
-sleep 1; ssh -4 -o BatchMode=yes "$host" "cat ~/.cache/app-publish/$1.out"
+# perl ends codex on the MacBook at the limit, even when this computer is gone by then.
+"$hc" run --on macbook --name "$1" --no-parent --no-notify --bg -- env DISABLE_AUTO_UPDATE=true zsh -lic "cd /tmp && perl -e 'alarm shift; exec @ARGV or die' $limit codex exec -m gpt-6.3-astra --skip-git-repo-check -c model_reasoning_effort=medium -o ~/.cache/app-publish/$1.out - < ~/.cache/app-publish/$1.txt; rm -f ~/.cache/app-publish/$1.txt" > /dev/null
+end=$((SECONDS + limit + 30))
+until mac "test ! -e ~/.cache/app-publish/$1.txt"; do
+  if [ $SECONDS -ge $end ]; then
+    "$hc" kill "macbook/$1" > /dev/null 2>&1 || "$hc" kill "$1" > /dev/null 2>&1 || true
+    mac "rm -f ~/.cache/app-publish/$1.txt" || true
+    echo "mac-codex: $1 passed its limit of $minutes minutes and was stopped" >&2
+    exit 124
+  fi
+  sleep "${MAC_CODEX_POLL:-10}"
+done
+sleep 1
+mac "test -s ~/.cache/app-publish/$1.out" ||
+  { echo "mac-codex: $1 ended without a report. It may have reached its limit of $minutes minutes." >&2; exit 124; }
+mac "cat ~/.cache/app-publish/$1.out"

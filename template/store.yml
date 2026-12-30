@@ -1,5 +1,6 @@
 name: Publish to stores
 # Run it from GitHub: Actions → Publish to stores → Run workflow.
+# The shared workflows are pinned to one commit. Move to a newer one with: app-publish pin <this repository's folder>
 on:
   workflow_dispatch:
     inputs:

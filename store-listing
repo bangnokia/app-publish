@@ -1,136 +1,216 @@
 #!/usr/bin/env python3
 """Sends an app's store texts and pictures to Google Play or App Store Connect.
 
-Usage: store-listing google|apple <app-id> <store folder>
+Usage: store-listing google <app-id> <store folder> [--yes]
+       store-listing apple <app-id> <store folder> --version V --build N [--yes]
+
 The folder has listing.json, google/*.png with feature.png and icon.png, apple/iphone/*.png and apple/ipad/*.png.
-Pictures already in the store are replaced. Nothing is submitted for review or made public.
+Every text and picture is checked first. Without --yes it only reads and prints what it would change.
+Apple gets exactly the version and build you name. Pictures already in the store are replaced.
+Nothing is submitted for review or made public.
 """
-import base64, hashlib, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, hashlib, json, sys
 from pathlib import Path
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding, utils
 
-if len(sys.argv) != 4 or sys.argv[1] not in ("google", "apple"):
-    sys.exit(__doc__)
-store, app_id, folder = sys.argv[1], sys.argv[2], Path(sys.argv[3])
-shared = Path(os.environ.get("APP_PUBLISH_KEYS", Path.home() / ".config/app-publish")) / "shared"
-listing = json.loads((folder / "listing.json").read_text())
-locale = listing["locale"]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import stores
+from stores import Stop, confirm, state_of
 
-
-def b64(data):
-    return base64.urlsafe_b64encode(data).rstrip(b"=")
+EDITABLE = ("PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED", "INVALID_BINARY")
+# Apple's sizes in pixels, upright. Sideways is fine too.
+APPLE_SIZES = {"iphone": ("APP_IPHONE_67", {(1260, 2736), (1284, 2778), (1290, 2796), (1320, 2868)}),
+               "ipad": ("APP_IPAD_PRO_3GEN_129", {(2048, 2732), (2064, 2752)})}
+MB = 1024 * 1024
 
 
-def jwt(head, body, sign):
-    text = b".".join(b64(json.dumps(part).encode()) for part in (head, body))
-    return (text + b"." + b64(sign(text))).decode()
-
-
-def http(method, url, data=None, headers=None):
-    if isinstance(data, (dict, list)):
-        data, headers = json.dumps(data).encode(), {"Content-Type": "application/json", **(headers or {})}
+def check(folder, store):
+    """Reads listing.json and the pictures. Stops with every problem found, before anything is sent."""
+    wrong = []
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, data, headers or {}, method=method), timeout=120) as r:
-            body = r.read()
-            return json.loads(body) if body.startswith(b"{") else {}
-    except urllib.error.HTTPError as error:
-        sys.exit(f"{method} {url.split('?')[0]} answered {error.code}: {error.read().decode()[:700]}")
+        listing = json.loads((folder / "listing.json").read_text())
+    except (OSError, ValueError) as error:
+        raise Stop(f"Can't read {folder / 'listing.json'}: {error}")
+
+    def text(where, key, limit, start=""):
+        value = where.get(key) if isinstance(where, dict) else None
+        label = key if where is listing else f"{store}.{key}"
+        if not isinstance(value, str) or not value.strip():
+            wrong.append(f"{label} is missing")
+        elif len(value) > limit:
+            wrong.append(f"{label} has {len(value)} characters, the limit is {limit}")
+        elif not value.startswith(start):
+            wrong.append(f"{label} must start with {start}")
+
+    def picture(file, sizes=None, clear=True, limit=8 * MB):
+        try:
+            width, height, alpha = stores.png(file)
+        except (Stop, OSError) as error:
+            return wrong.append(str(error))
+        name = file.relative_to(folder)
+        if callable(sizes) and not sizes(width, height) or isinstance(sizes, set) and (min(width, height), max(width, height)) not in sizes:
+            wrong.append(f"{name} is {width}x{height}, which this store slot doesn't take")
+        if alpha and not clear:
+            wrong.append(f"{name} has transparency, which the store refuses here")
+        if file.stat().st_size > limit:
+            wrong.append(f"{name} is larger than {limit // MB} MB")
+
+    text(listing, "locale", 10)
+    text(listing, "description", 4000)
+    words, pictures = listing.get(store), {}
+    if store == "google":
+        text(words, "title", 30)
+        text(words, "short", 80)
+        contact = words.get("contact") if isinstance(words, dict) else None
+        text(contact, "website", 200, "https://")
+        if not isinstance(contact, dict) or "@" not in str(contact.get("email")):
+            wrong.append("google.contact.email is missing")
+        pictures = {"icon": [folder / "google/icon.png"], "featureGraphic": [folder / "google/feature.png"],
+                    "phoneScreenshots": sorted((folder / "google").glob("[0-9]*.png"))}
+        picture(pictures["icon"][0], {(512, 512)}, limit=MB)
+        picture(pictures["featureGraphic"][0], lambda w, h: (w, h) == (1024, 500), clear=False, limit=15 * MB)
+        for file in pictures["phoneScreenshots"]:
+            picture(file, lambda w, h: 320 <= min(w, h) and max(w, h) <= 3840 and max(w, h) <= 2 * min(w, h))
+        if not 2 <= len(pictures["phoneScreenshots"]) <= 8:
+            wrong.append(f"google/ has {len(pictures['phoneScreenshots'])} screenshots named 1-….png. Google takes 2 to 8")
+    else:
+        text(words, "id", 20)
+        text(words, "subtitle", 30)
+        text(words, "keywords", 100)
+        text(words, "promo", 170)
+        text(words, "category", 60)
+        text(words, "copyright", 200)
+        for key in ("support", "marketing", "privacy"):
+            text(words, key, 255, "https://")
+        for device, (_, sizes) in APPLE_SIZES.items():
+            pictures[device] = sorted((folder / "apple" / device).glob("*.png"))
+            for file in pictures[device]:
+                picture(file, sizes, clear=False)
+            if len(pictures[device]) > 10:
+                wrong.append(f"apple/{device} has {len(pictures[device])} pictures. Apple takes 10")
+        if not pictures["iphone"]:
+            wrong.append("apple/iphone has no pictures")
+    if wrong:
+        raise Stop(f"{folder} is not ready. Nothing was sent.\n  " + "\n  ".join(wrong))
+    return listing, pictures
 
 
-def google():
-    key, now = json.loads((shared / "play.json").read_text()), int(time.time())
-    private = serialization.load_pem_private_key(key["private_key"].encode(), None)
-    assertion = jwt({"alg": "RS256", "typ": "JWT"}, {
-        "iss": key["client_email"], "scope": "https://www.googleapis.com/auth/androidpublisher",
-        "aud": "https://oauth2.googleapis.com/token", "iat": now, "exp": now + 1800,
-    }, lambda text: private.sign(text, padding.PKCS1v15(), hashes.SHA256()))
-    token = http("POST", "https://oauth2.googleapis.com/token", urllib.parse.urlencode({
-        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion}).encode())["access_token"]
-    auth = {"Authorization": "Bearer " + token}
-    path = f"androidpublisher/v3/applications/{app_id}/edits"
-    base = "https://androidpublisher.googleapis.com/"
-    edit = http("POST", base + path, {}, auth)["id"]
-    text = listing["google"]
-    http("PUT", f"{base}{path}/{edit}/listings/{locale}", {"language": locale, "title": text["title"],
-         "shortDescription": text["short"], "fullDescription": listing["description"]}, auth)
-    http("PUT", f"{base}{path}/{edit}/details", {"defaultLanguage": locale, "contactEmail": text["contact"]["email"],
-         "contactWebsite": text["contact"]["website"]}, auth)
-    pictures = {"icon": [folder / "google/icon.png"], "featureGraphic": [folder / "google/feature.png"],
-                "phoneScreenshots": sorted((folder / "google").glob("[0-9]*.png"))}
-    for kind, files in pictures.items():
-        http("DELETE", f"{base}{path}/{edit}/listings/{locale}/{kind}", headers=auth)
-        for file in files:
-            http("POST", f"{base}upload/{path}/{edit}/listings/{locale}/{kind}?uploadType=media", file.read_bytes(),
-                 {"Content-Type": "image/png", **auth})
-        print(kind, len(files))
-    http("POST", f"{base}{path}/{edit}:commit", b"", auth)
+def google(args, folder):
+    listing, pictures = check(folder, "google")
+    text, locale = listing["google"], listing["locale"]
+    play = stores.Google(args.app_id)
+    plan = [f"replace the {locale} title, short and full description, and the contact email and website"]
+    plan += [f"replace {kind} with {len(files)} picture{'s' * (len(files) > 1)}" for kind, files in pictures.items()]
+    if not confirm(args.yes, plan):
+        return
+
+    def change(edit):
+        play.call("PUT", f"{edit}/listings/{locale}", {"language": locale, "title": text["title"],
+                  "shortDescription": text["short"], "fullDescription": listing["description"]})
+        play.call("PATCH", f"{edit}/details", {"defaultLanguage": locale, "contactEmail": text["contact"]["email"],
+                  "contactWebsite": text["contact"]["website"]})
+        for kind, files in pictures.items():
+            play.call("DELETE", f"{edit}/listings/{locale}/{kind}")
+            for file in files:
+                play.call("POST", f"{edit}/listings/{locale}/{kind}", file.read_bytes(), upload="image/png")
+
+    play.edit(change)
     print("Google Play listing saved")
 
 
-def apple():
-    now, root = int(time.time()), "https://api.appstoreconnect.apple.com/v1/"
-    private = serialization.load_pem_private_key((shared / "apple-key.p8").read_bytes(), None)
+def apple(args, folder):
+    if not args.version or not args.build:
+        raise Stop("Apple needs --version and --build. The newest build is never taken for you.")
+    listing, pictures = check(folder, "apple")
+    text, locale = listing["apple"], listing["locale"]
+    store = stores.Apple()
+    app = store.app(args.app_id)
+    if app["id"] != text["id"]:
+        raise Stop("listing.json names a different app")
+    build = store.build(app, args.version, args.build)
+    version = store.version(app, args.version)
+    plan, rename = [], None
+    if version:
+        if state_of(version) not in EDITABLE:
+            raise Stop(f"Version {args.version} is {state_of(version)} and can't be edited now")
+    else:
+        open_ = [v for v in store.get(f"v1/apps/{app['id']}/appStoreVersions", **{"filter[platform]": "IOS"}) if state_of(v) in EDITABLE]
+        if len(open_) > 1:
+            raise Stop(f"{len(open_)} versions are open for editing and none is {args.version}. Say which by its number.")
+        busy = [v for v in store.get(f"v1/apps/{app['id']}/appStoreVersions", **{"filter[platform]": "IOS"})
+                if state_of(v) in ("WAITING_FOR_REVIEW", "IN_REVIEW", "READY_FOR_REVIEW", "PENDING_DEVELOPER_RELEASE")]
+        if busy:
+            raise Stop(f"Version {busy[0]['attributes']['versionString']} is {state_of(busy[0])}. A new version has to wait for it.")
+        rename = open_[0] if open_ else None
+        plan.append(f"rename version {rename['attributes']['versionString']} to {args.version}" if rename else f"create version {args.version}")
+    attached = store.first(f"v1/appStoreVersions/{(version or rename)['id']}/build") if version or rename else None
+    if not attached or attached["id"] != build["id"]:
+        plan.append(f"attach build {args.build}" + (f", replacing build {attached['attributes']['version']}" if attached else ""))
+    plan += [f"replace the {locale} description, keywords, promotional text, links, subtitle, category and copyright", "release by hand after approval"]
+    plan += [f"replace the {device} pictures with {len(files)}" for device, files in pictures.items() if files]
 
-    def sign(text):
-        r, s = utils.decode_dss_signature(private.sign(text, ec.ECDSA(hashes.SHA256())))
-        return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    def read(target):
+        """Everything that will be changed, found before the first change."""
+        words = [x for x in store.get(f"v1/appStoreVersions/{target['id']}/appStoreVersionLocalizations") if x["attributes"]["locale"] == locale]
+        infos = [i for i in store.get(f"v1/apps/{app['id']}/appInfos") if (i["attributes"].get("state") or i["attributes"].get("appStoreState"))
+                 not in ("READY_FOR_SALE", "READY_FOR_DISTRIBUTION")]
+        if len(words) != 1 or len(infos) != 1:
+            raise Stop(f"Expected one {locale} text and one editable app info, found {len(words)} and {len(infos)}. Look in App Store Connect.")
+        names = [x for x in store.get(f"v1/appInfos/{infos[0]['id']}/appInfoLocalizations") if x["attributes"]["locale"] == locale]
+        if len(names) != 1:
+            raise Stop(f"The app info has no {locale} name. Add the language in App Store Connect.")
+        sets = {s["attributes"]["screenshotDisplayType"]: s["id"] for s in store.get(f"v1/appStoreVersionLocalizations/{words[0]['id']}/appScreenshotSets")}
+        old = {kind: store.get(f"v1/appScreenshotSets/{id}/appScreenshots") for kind, id in sets.items()}
+        return words[0], infos[0], names[0], sets, old
 
-    auth = {"Authorization": "Bearer " + jwt(
-        {"alg": "ES256", "kid": (shared / "apple-key-id.txt").read_text().strip(), "typ": "JWT"},
-        {"iss": (shared / "apple-issuer.txt").read_text().strip(), "iat": now, "exp": now + 1100, "aud": "appstoreconnect-v1"}, sign)}
+    found = read(version or rename) if version or rename else None
+    if not confirm(args.yes, plan):
+        return
 
-    def api(method, path, kind=None, id=None, attributes=None, **relations):
-        data = None
-        if kind:
-            data = {"data": {"type": kind, **({"id": id} if id else {}), "attributes": attributes or {}, "relationships": {
-                name: {"data": {"type": value[0], "id": value[1]}} for name, value in relations.items()}}}
-        return http(method, root + path, data, auth).get("data")
-
-    text = listing["apple"]
-    app = api("GET", f"apps/{text['id']}")
-    if app["attributes"]["bundleId"] != app_id:
-        sys.exit("listing.json names a different app")
-    version = next(v for v in api("GET", f"apps/{app['id']}/appStoreVersions") if v["attributes"]["appStoreState"]
-                   in ("PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED"))
-    build = max((b for b in api("GET", f"builds?filter[app]={app['id']}&filter[processingState]=VALID&limit=20")),
-                key=lambda b: b["attributes"]["uploadedDate"])
-    # The version shown in the store has to match the build.
-    api("PATCH", f"appStoreVersions/{version['id']}", "appStoreVersions", version["id"], {
-        "versionString": build["attributes"]["version"], "copyright": text["copyright"], "releaseType": "MANUAL"},
-        build=("builds", build["id"]))
-    print("Version", build["attributes"]["version"], "with its build")
-    words = next(x for x in api("GET", f"appStoreVersions/{version['id']}/appStoreVersionLocalizations")
-                 if x["attributes"]["locale"] == locale)
-    api("PATCH", f"appStoreVersionLocalizations/{words['id']}", "appStoreVersionLocalizations", words["id"], {
+    attributes = {"versionString": args.version, "copyright": text["copyright"], "releaseType": "MANUAL"}
+    if version or rename:
+        version = store.send("PATCH", f"v1/appStoreVersions/{(version or rename)['id']}", "appStoreVersions", (version or rename)["id"],
+                             attributes, build=("builds", build["id"]))
+    else:
+        version = store.send("POST", "v1/appStoreVersions", "appStoreVersions", attributes={"platform": "IOS", **attributes},
+                             app=("apps", app["id"]), build=("builds", build["id"]))
+    print("Version", args.version, "with build", args.build)
+    words, info, name, sets, old = found or read(version)
+    store.send("PATCH", f"v1/appStoreVersionLocalizations/{words['id']}", "appStoreVersionLocalizations", words["id"], {
         "description": listing["description"], "keywords": text["keywords"], "promotionalText": text["promo"],
         "supportUrl": text["support"], "marketingUrl": text["marketing"]})
-    info = next(i for i in api("GET", f"apps/{app['id']}/appInfos") if i["attributes"]["appStoreState"] != "READY_FOR_SALE")
-    api("PATCH", f"appInfos/{info['id']}", "appInfos", info["id"], primaryCategory=("appCategories", text["category"]))
-    name = next(x for x in api("GET", f"appInfos/{info['id']}/appInfoLocalizations") if x["attributes"]["locale"] == locale)
-    api("PATCH", f"appInfoLocalizations/{name['id']}", "appInfoLocalizations", name["id"],
-        {"subtitle": text["subtitle"], "privacyPolicyUrl": text["privacy"]})
-    sets = {s["attributes"]["screenshotDisplayType"]: s["id"]
-            for s in api("GET", f"appStoreVersionLocalizations/{words['id']}/appScreenshotSets")}
-    for device, kind in (("iphone", "APP_IPHONE_67"), ("ipad", "APP_IPAD_PRO_3GEN_129")):
-        files = sorted((folder / "apple" / device).glob("*.png"))
+    store.send("PATCH", f"v1/appInfos/{info['id']}", "appInfos", info["id"], primaryCategory=("appCategories", text["category"]))
+    store.send("PATCH", f"v1/appInfoLocalizations/{name['id']}", "appInfoLocalizations", name["id"],
+               {"subtitle": text["subtitle"], "privacyPolicyUrl": text["privacy"]})
+    for device, files in pictures.items():
+        kind = APPLE_SIZES[device][0]
         if not files:
             continue
-        group = sets.get(kind) or api("POST", "appScreenshotSets", "appScreenshotSets", None, {"screenshotDisplayType": kind},
-                                      appStoreVersionLocalization=("appStoreVersionLocalizations", words["id"]))["id"]
-        for old in api("GET", f"appScreenshotSets/{group}/appScreenshots"):
-            api("DELETE", f"appScreenshots/{old['id']}")
+        group = sets.get(kind) or store.send("POST", "v1/appScreenshotSets", "appScreenshotSets", attributes={"screenshotDisplayType": kind},
+                                             appStoreVersionLocalization=("appStoreVersionLocalizations", words["id"]))["id"]
+        for shot in old.get(kind, []):
+            store.send("DELETE", f"v1/appScreenshots/{shot['id']}")
         for file in files:
             data = file.read_bytes()
-            shot = api("POST", "appScreenshots", "appScreenshots", None, {"fileName": file.name, "fileSize": len(data)},
-                       appScreenshotSet=("appScreenshotSets", group))
-            for part in shot["attributes"]["uploadOperations"]:
-                http(part["method"], part["url"], data[part["offset"]:part["offset"] + part["length"]],
-                     {h["name"]: h["value"] for h in part["requestHeaders"]})
-            api("PATCH", f"appScreenshots/{shot['id']}", "appScreenshots", shot["id"],
-                {"uploaded": True, "sourceFileChecksum": hashlib.md5(data).hexdigest()})
+            shot = store.send("POST", "v1/appScreenshots", "appScreenshots", attributes={"fileName": file.name, "fileSize": len(data)},
+                              appScreenshotSet=("appScreenshotSets", group))
+            store.upload(shot["attributes"]["uploadOperations"], data)
+            store.send("PATCH", f"v1/appScreenshots/{shot['id']}", "appScreenshots", shot["id"],
+                       {"uploaded": True, "sourceFileChecksum": hashlib.md5(data).hexdigest()})
         print(device, len(files))
     print("App Store listing saved")
 
 
-google() if store == "google" else apple()
+def main():
+    parser = argparse.ArgumentParser(usage=__doc__)
+    parser.add_argument("store", choices=["google", "apple"])
+    parser.add_argument("app_id")
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--version")
+    parser.add_argument("--build")
+    parser.add_argument("--yes", action="store_true")
+    args = parser.parse_args()
+    (google if args.store == "google" else apple)(args, args.folder)
+
+
+stores.run(main)

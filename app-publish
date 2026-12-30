@@ -1,17 +1,59 @@
 #!/usr/bin/env bash
-# Sets up an app for the shared store workflows. See README.md.
+# Sets up an app for the shared store workflows and runs the store commands. See README.md.
 set -euo pipefail
 umask 077
 kit=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 keys=${APP_PUBLISH_KEYS:-$HOME/.config/app-publish}
 remote=${APP_PUBLISH_REPO:-bangnokia/app-publish}
-usage() { echo "Usage: app-publish new <app-id> <mygo|flutter|capacitor> <repo folder>
-       app-publish check <app-id>
-       app-publish secrets <app-id> <owner/repo>" >&2; exit 2; }
+usage() { echo "Usage: app-publish ready [GitHub owner ...]
+       app-publish new <app-id> <mygo|flutter|capacitor> <repo folder>
+       app-publish check <app-id> [android|ios]
+       app-publish secrets <app-id> <owner/repo>
+       app-publish pin <repo folder> [commit]
+       app-publish submit|watch|release apple|google <app-id> ...
+       app-publish data-safety <app-id> <answers.csv>
+       app-publish plans apple|google <app-id> <plans.json>" >&2; exit 2; }
 fail() { echo "$*" >&2; exit 1; }
+
+# The commit of the shared workflows that apps pin to.
+commit() {
+  local ref=${1:-${APP_PUBLISH_REF:-}}
+  [ -n "$ref" ] || ref=$(git ls-remote "https://github.com/$remote" refs/heads/main | cut -f1)
+  [[ $ref =~ ^[0-9a-f]{40}$ ]] || fail "Can't find the commit to pin to. Name it: a full 40-letter commit of $remote"
+  echo "$ref"
+}
+
+# Points an app's store.yml at one commit, for the workflows and for the tool they fetch.
+pin() {
+  local file=$1 ref=$2
+  grep -q "uses: $remote/.github/workflows/" "$file" || fail "$file doesn't use the workflows of $remote"
+  awk -v kit="uses: $remote/.github/workflows/" -v ref="$ref" '
+    index($0, kit) { sub(/@[^ ]*/, "@" ref); print; wait = 1; next }
+    /^ *kit_ref:/ { next }
+    wait && /^ *with:/ { print; match($0, /^ */); printf "%*s  kit_ref: %s\n", RLENGTH, "", ref; wait = 0; next }
+    { print }' "$file" > "$file.new"
+  mv "$file.new" "$file"
+  chmod 644 "$file"
+}
+
+case ${1:-} in
+  ready) shift; exec "$kit/ready" "$@" ;;
+  submit|watch|release|data-safety|plans) exec "$kit/store" "$@" ;;
+  pin)
+    [ $# = 2 ] || [ $# = 3 ] || usage
+    [ -f "$2/.github/workflows/store.yml" ] || fail "No $2/.github/workflows/store.yml"
+    ref=$(commit "${3:-}")
+    pin "$2/.github/workflows/store.yml" "$ref"
+    echo "Pinned $2/.github/workflows/store.yml to $ref. Commit it."
+    exit ;;
+esac
+
 [ $# -ge 2 ] || usage
 command=$1 id=$2 app="$keys/apps/$2"
 [[ $id =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]] || fail "Not a valid app ID: $id"
+# App repositories get the upload key when there is one, so the Admin key stays on this computer.
+upload=$keys/shared/apple-key
+[ ! -s "$keys/shared/apple-upload-key.p8" ] || upload=$keys/shared/apple-upload-key
 
 # secret name | file | platform. Shared files serve every app.
 list() {
@@ -19,8 +61,8 @@ list() {
 PLAY_SERVICE_ACCOUNT|$keys/shared/play.json|android
 ANDROID_KEYSTORE_BASE64|$app/upload.jks|android
 ANDROID_KEYSTORE_PASSWORD|$app/upload-password.txt|android
-APP_STORE_CONNECT_KEY_P8|$keys/shared/apple-key.p8|ios
-APP_STORE_CONNECT_KEY_ID|$keys/shared/apple-key-id.txt|ios
+APP_STORE_CONNECT_KEY_P8|$upload.p8|ios
+APP_STORE_CONNECT_KEY_ID|$upload-id.txt|ios
 APP_STORE_CONNECT_ISSUER_ID|$keys/shared/apple-issuer.txt|ios
 IOS_DISTRIBUTION_P12_BASE64|$keys/shared/apple-distribution.p12|ios
 IOS_DISTRIBUTION_P12_PASSWORD|$keys/shared/apple-distribution-password.txt|ios
@@ -36,6 +78,7 @@ case $command in
     [ -f "$kit/template/$kind.android" ] || usage
     [ -d "$repo" ] || fail "No such folder: $repo"
     [ ! -e "$out" ] || fail "$out already exists"
+    ref=$(commit)
     mkdir -p "$keys/shared" "$app" "$(dirname "$out")"
     # Never replace an upload key. Google Play only accepts the one it knows.
     if [ ! -e "$app/upload.jks" ]; then
@@ -45,18 +88,26 @@ case $command in
     fi
     (umask 022; sed -e "/^@ANDROID@$/{r $kit/template/$kind.android" -e 'd}' -e "/^@IOS@$/{r $kit/template/$kind.ios" -e 'd}' \
       -e "s|@KIT@|$remote|; s|@APP_ID@|$id|" "$kit/template/store.yml" > "$out")
-    echo "Wrote $out. Check its build commands."
+    pin "$out" "$ref"
+    echo "Wrote $out, pinned to $ref. Check its build commands."
     echo "Keys for this app are in $app. Back them up."
     ;;
   check)
-    list | while IFS='|' read -r name file platform; do
+    [ $# = 2 ] || { [ $# = 3 ] && [[ $3 =~ ^(android|ios)$ ]]; } || usage
+    missing=0
+    while IFS='|' read -r name file platform; do
+      [ $# = 2 ] || [ "$platform" = "$3" ] || [ "$platform" = optional ] || continue
       [ -s "$file" ] && state=ready || state=MISSING
       [ "$platform$state" = optionalMISSING ] && state=unused
+      [ $state != MISSING ] || missing=$((missing + 1))
       printf '%-9s %-8s %-31s %s\n' "$state" "$platform" "$name" "$file"
-    done
+    done < <(list)
+    [ $missing = 0 ] || fail "$missing missing. See README.md for where each one comes from."
     ;;
   secrets)
     [ $# = 3 ] || usage
+    [ "$upload" != "$keys/shared/apple-key" ] || [ ! -s "$upload.p8" ] ||
+      echo "Note: $3 gets the Admin Apple key. Save a Developer key as shared/apple-upload-key.p8 to keep it here. See README.md." >&2
     list | while IFS='|' read -r name file platform; do
       [ -s "$file" ] || { echo "skipped $name"; continue; }
       case $name in

@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Tests every shared account and tool for real and prints ready, blocked or unknown for each, with the next step.
+
+Usage: app-publish ready [GitHub owner ...]
+
+Only reads. Takes under a minute. Exits 1 when something is blocked.
+Name the GitHub owners whose build minutes matter, such as the organization of an app.
+"""
+import json, os, shutil, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import stores
+from stores import KEYS, SHARED, Stop
+
+if any(a.startswith("-") for a in sys.argv[1:]):
+    sys.exit(__doc__)
+stores.TIMEOUT = 20
+env = os.environ.get
+CLOUDFLARE = env("APP_PUBLISH_CLOUDFLARE_URL", "https://api.cloudflare.com/client/v4")
+REVENUECAT = env("APP_PUBLISH_REVENUECAT_URL", "https://api.revenuecat.com/v2")
+POLAR = env("APP_PUBLISH_POLAR_URL", "https://api.polar.sh/v1")
+SERVER, MAC = env("APP_PUBLISH_SERVER", "oracle"), env("MAC_HOST", "daudau@100.99.235.216")
+APPS = sorted(p.name for p in (KEYS / "apps").iterdir() if p.is_dir()) if (KEYS / "apps").is_dir() else []
+READY, BLOCKED, UNKNOWN = "ready", "blocked", "unknown"
+# Minutes a month that come with each GitHub plan, and how much a minute on each machine counts.
+MINUTES = {"free": 2000, "pro": 3000, "team": 3000, "enterprise": 50000}
+WEIGHT = {"linux": 1, "windows": 2, "macos": 10}
+
+
+def sh(*command, seconds=20):
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=seconds, stdin=subprocess.DEVNULL)
+        return done.returncode, done.stdout.strip(), done.stderr.strip()
+    except FileNotFoundError:
+        return 127, "", f"{command[0]} is not installed"
+    except subprocess.TimeoutExpired:
+        return 124, "", "no answer in time"
+
+
+def bearer(url, token):
+    return stores.request("GET", url, headers={"Authorization": "Bearer " + token, "Accept": "application/json", "User-Agent": "app-publish"})
+
+
+def secret(file):
+    return file.read_text().strip()
+
+
+def tools():
+    missing = [t for t in ("openssl", "keytool", "gh", "ssh", "git") if not shutil.which(t)]
+    try:
+        import cryptography  # noqa: F401
+    except ImportError:
+        missing.append("python cryptography")
+    if missing:
+        return BLOCKED, "missing: " + ", ".join(missing), "install them"
+    return READY, "openssl, keytool, gh, ssh, git, python cryptography", ""
+
+
+def apple_api():
+    try:
+        apps = stores.Apple().get("v1/apps", limit=200)
+    except Stop as stop:
+        text = str(stop)
+        if "AGREEMENT" in text.upper():
+            return BLOCKED, "Apple wants a new agreement accepted", "the Account Holder accepts it at developer.apple.com/account"
+        return BLOCKED, text, "check shared/apple-key.p8, its key ID and issuer in App Store Connect, Users and Access, Integrations"
+    return READY, f"{len(apps)} apps; the Developer Program agreement is in force, or Apple would refuse the key", ""
+
+
+def apple_paid():
+    apps = stores.Apple().get("v1/apps", **{"filter[appStoreVersions.appStoreState]": "PENDING_CONTRACT", "limit": 1})
+    if apps:
+        return BLOCKED, "an app is approved but waits for the Paid Apps Agreement", "the Account Holder signs it in App Store Connect, Business"
+    return UNKNOWN, "the API can't read the Paid Apps Agreement, tax or bank", "before selling, look at App Store Connect, Business"
+
+
+def apple_role():
+    try:
+        stores.Apple().call("GET", "v1/users", limit=1)
+        admin = "the shared key is Admin"
+    except Stop as stop:
+        if getattr(stop, "code", 0) != 403:
+            raise
+        admin = "the shared key is not Admin"
+    if not (SHARED / "apple-upload-key.p8").is_file():
+        return UNKNOWN, f"{admin}; app repositories get this same key", "create a Developer key as shared/apple-upload-key.p8, see README.md, Safer keys"
+    stores.Apple("apple-upload-key").get("v1/apps", limit=1)
+    return READY, f"{admin}; app repositories get the separate upload key, which answers", ""
+
+
+def apple_signing():
+    for file in ("apple-distribution.p12", "apple-distribution-password.txt"):
+        if not (SHARED / file).is_file():
+            return BLOCKED, f"shared/{file} is missing", "export the Apple Distribution certificate, see README.md"
+    pem = subprocess.run(["openssl", "pkcs12", "-legacy", "-in", SHARED / "apple-distribution.p12", "-nokeys", "-passin",
+                          f"file:{SHARED / 'apple-distribution-password.txt'}"], capture_output=True, text=True, timeout=20)
+    if pem.returncode:
+        return BLOCKED, "the certificate file doesn't open with its password", "export it again"
+    out = subprocess.run(["openssl", "x509", "-noout", "-serial", "-enddate"], input=pem.stdout, capture_output=True, text=True, timeout=20).stdout
+    found = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    end = datetime.strptime(found["notAfter"], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+    days = (end - datetime.now(timezone.utc)).days
+    listed = any(c["attributes"]["serialNumber"].lstrip("0").upper() == found["serial"].lstrip("0").upper()
+                 for c in stores.Apple().get("v1/certificates", limit=200))
+    if days < 0 or not listed:
+        return BLOCKED, "the distribution certificate has expired" if days < 0 else "Apple doesn't list the distribution certificate", "make a new one in Apple Developer, Certificates"
+    old = []
+    for app in APPS:
+        profile = KEYS / "apps" / app / "apple.mobileprovision"
+        if profile.is_file():
+            plist = subprocess.run(["openssl", "smime", "-inform", "der", "-verify", "-noverify", "-in", profile], capture_output=True, timeout=20).stdout
+            when = plist.split(b"<key>ExpirationDate</key>")[-1].split(b"<date>")[-1][:20].decode(errors="replace")
+            if when[:10] < datetime.now(timezone.utc).strftime("%Y-%m-%d"):
+                old.append(app)
+    if old:
+        return BLOCKED, f"the profile has expired for {', '.join(old)}", "move it away and run apple-profile again"
+    if days < 30:
+        return UNKNOWN, f"the distribution certificate ends in {days} days", "make a new one soon"
+    return READY, f"distribution certificate good for {days} days, profiles current", ""
+
+
+def google_play():
+    seen = []
+    for app in APPS or [None]:
+        try:
+            play = stores.Google(app or "none")
+        except Stop as stop:
+            return BLOCKED, str(stop), "check shared/play.json and that the Play Developer API is on in Google Cloud"
+        if app:
+            try:
+                play.get("subscriptions", pageSize=1)
+                seen.append(app)
+            except Stop as stop:
+                if getattr(stop, "code", 0) not in (403, 404):
+                    raise
+    if not seen:
+        return UNKNOWN, "the key signs in, but no app answered", "create the app page in Play Console and invite the service account"
+    return READY, f"signs in and reads {', '.join(seen)}; payments profile and policy state can't be read", ""
+
+
+def cloudflare():
+    token, account = env("CLOUDFLARE_API_TOKEN"), env("CLOUDFLARE_ACCOUNT_ID")
+    if not token or not account:
+        return BLOCKED, "CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is not set", "put both in the environment"
+    try:
+        zones = bearer(f"{CLOUDFLARE}/zones?per_page=1", token)
+        bearer(f"{CLOUDFLARE}/accounts/{account}", token)
+    except Stop as stop:
+        return BLOCKED, str(stop), "make a new token in Cloudflare, My Profile, API Tokens"
+    return READY, f"reads the account and {zones.get('result_info', {}).get('total_count', '?')} zones; writing to a new domain is untested", ""
+
+
+def per_app(file, label, call):
+    """Keys that belong to one app each, such as a RevenueCat project."""
+    lines, state = [], READY
+    for app in APPS:
+        if (KEYS / "apps" / app / file).is_file():
+            try:
+                lines.append(f"{app}: {call(secret(KEYS / 'apps' / app / file))}")
+            except Stop as stop:
+                lines.append(f"{app}: {stop}")
+                state = BLOCKED
+    if not lines:
+        return UNKNOWN, f"no app has a {label} key in apps/<app-id>/{file}", "an app that sells creates one"
+    return state, "; ".join(lines), "make a new key and save it" if state == BLOCKED else ""
+
+
+def revenuecat():
+    return per_app("rc-secret-v2.txt", "RevenueCat", lambda token: f"project {', '.join(p['name'] for p in bearer(REVENUECAT + '/projects', token)['items']) or 'none'}")
+
+
+def polar():
+    def look(token):
+        found = bearer(POLAR + "/organizations/", token)["items"]
+        return ", ".join(f"{o['slug']} {o.get('status', '')}".strip() for o in found) or "no organization"
+    state, detail, step = per_app("polar-production.txt", "Polar", look)
+    if state == READY and not all(part.rstrip().endswith("active") for part in detail.split(";")):
+        return UNKNOWN, detail, "Polar hasn't approved the organization yet; look at polar.sh"
+    return state, detail, step
+
+
+def github():
+    code, user, error = sh("gh", "api", "user", "-q", ".login")
+    if code:
+        return BLOCKED, error.splitlines()[-1] if error else "gh failed", "gh auth login"
+    code, scopes, _ = sh("gh", "api", "user", "-i", "--silent")
+    scopes = next((line.split(":", 1)[1].strip() for line in scopes.splitlines() if line.lower().startswith("x-oauth-scopes:")), "")
+    missing = [s for s in ("repo", "workflow") if scopes and s not in [x.strip() for x in scopes.split(",")]]
+    if missing:
+        return BLOCKED, f"signed in as {user}, without {', '.join(missing)}", "gh auth refresh -s " + ",".join(missing)
+    return READY, f"signed in as {user}", ""
+
+
+def minutes(owner):
+    def check():
+        now = datetime.now(timezone.utc)
+        code, kind, _ = sh("gh", "api", f"users/{owner}", "-q", ".type")
+        org = kind == "Organization"
+        path = f"{'organizations' if org else 'users'}/{owner}/settings/billing/usage?year={now.year}&month={now.month}"
+        code, out, error = sh("gh", "api", path)
+        if code:
+            return UNKNOWN, "GitHub doesn't show this login the usage", "gh auth refresh -s user" if not org else "ask an owner of the organization"
+        _, plan, _ = sh("gh", "api", f"orgs/{owner}" if org else "user", "-q", ".plan.name")
+        used = paid = 0
+        for item in json.loads(out).get("usageItems", []):
+            if item.get("product") == "actions" and item.get("unitType") == "Minutes":
+                used += item["quantity"] * next((w for name, w in WEIGHT.items() if name in item["sku"].lower()), 1)
+                paid += item.get("netAmount", 0)
+        left = MINUTES.get(plan.lower(), 2000) - used
+        detail = f"about {max(left, 0):.0f} of {MINUTES.get(plan.lower(), 2000)} minutes left this month; a Mac minute counts as 10"
+        if paid:
+            return BLOCKED, f"{detail}; ${paid:.2f} was charged", "stop builds and look at the spending limit"
+        if left < 200:
+            return BLOCKED, detail, "queue builds for next month, or build on the MacBook. Don't buy more without asking"
+        return READY, detail, ""
+    return check
+
+
+def server():
+    code, out, error = sh("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", SERVER, "df -P / | tail -1; cat /proc/loadavg")
+    if code:
+        return BLOCKED, f"ssh {SERVER} failed: {error.splitlines()[-1] if error else code}", "check the server and the ssh key"
+    disk, load = out.splitlines()[0].split(), out.splitlines()[-1].split()[0]
+    if int(disk[4].rstrip("%")) >= 90:
+        return BLOCKED, f"disk {disk[4]} full", "free space before deploying"
+    return READY, f"ssh {SERVER} answers, disk {disk[4]} used, load {load}", ""
+
+
+def macbook():
+    code, out, error = sh("ssh", "-4", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", MAC,
+                          'zsh -lic "command -v codex" 2>/dev/null | tail -1; ioreg -n Root -d1 | grep -c CGSSessionScreenIsLocked')
+    if code > 1 or not out:
+        return BLOCKED, f"ssh to the MacBook failed: {error.splitlines()[-1] if error else code}", "ask the owner to wake it and put it online"
+    lines = out.splitlines()
+    if "codex" not in lines[0]:
+        return BLOCKED, "the MacBook answers, but codex is not installed there", "install codex on it"
+    hc = shutil.which("hc") or shutil.which("herdr-core")
+    listed = hc and "macbook" in sh(hc, "machine", "ls")[1]
+    if not listed:
+        return BLOCKED, "hc doesn't know a machine called macbook", "hc machine add"
+    if lines[-1] != "0":
+        return UNKNOWN, "the MacBook answers, but its screen is locked", "ask the owner to unlock it before browser work"
+    return READY, "answers, unlocked, codex and hc are there; whether Chrome is signed in to the stores is not tested", ""
+
+
+def mcp(name, tool, tell):
+    def check():
+        file = Path(env("APP_PUBLISH_MCP", Path.home() / ".claude.json"))
+        try:
+            config = json.loads(file.read_text())
+        except (OSError, ValueError):
+            return UNKNOWN, f"no connection settings in {file}", f"add the {name} MCP server to Claude"
+        found = [config.get("mcpServers", {}).get(name)] + [p.get("mcpServers", {}).get(name) for p in config.get("projects", {}).values()]
+        found = next((f for f in found if f and f.get("url")), None)
+        if not found:
+            return UNKNOWN, f"{file} has no {name} MCP server", f"add the {name} MCP server to Claude"
+        headers = {**found.get("headers", {}), "Accept": "application/json, text/event-stream", "User-Agent": "app-publish"}
+        ask = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}}
+        # stores.request reads JSON only, so a streamed answer is read here.
+        import urllib.request
+        try:
+            with urllib.request.urlopen(urllib.request.Request(found["url"], json.dumps(ask).encode(), {**headers, "Content-Type": "application/json"}), timeout=20) as r:
+                text = r.read().decode()
+        except OSError as error:
+            return BLOCKED, f"{name} doesn't answer: {getattr(error, 'reason', error)}", "check that it runs and that its token is current"
+        text = text if text.lstrip().startswith("{") else next((l[5:] for l in reversed(text.splitlines()) if l.startswith("data:")), "{}")
+        result = json.loads(text).get("result") or {}
+        if result.get("isError") or not result:
+            return BLOCKED, f"{name} refused {tool}", "check its token"
+        body = " ".join(part.get("text", "") for part in result.get("content", []))
+        try:
+            return tell(json.loads(body))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return READY, f"answers {tool}", ""
+    return check
+
+
+def mail(found):
+    count = lambda value: value if isinstance(value, int) else len(value)
+    return READY, f"crabox answers: {count(found['domains'])} domains, {count(found['mailboxes'])} mailboxes", ""
+
+
+def social(found):
+    accounts = found["accounts"]
+    ok = [a for a in accounts if a.get("connected") and a.get("enabled")]
+    if not found.get("publishingEnabled", True):
+        return UNKNOWN, f"{len(ok)} of {len(accounts)} accounts connected, publishing is switched off", "switch publishing on in Postslop when it is time"
+    if not ok:
+        return BLOCKED, "no social account is connected", "connect accounts in Postslop"
+    return READY, f"{len(ok)} of {len(accounts)} accounts connected", ""
+
+
+CHECKS = [
+    ("Tools on this computer", tools), ("Apple API and program agreement", apple_api), ("Apple paid agreement", apple_paid),
+    ("Apple keys for repositories", apple_role), ("Apple signing", apple_signing), ("Google Play", google_play),
+    ("Cloudflare", cloudflare), ("RevenueCat", revenuecat), ("Polar", polar), ("GitHub", github),
+    *[(f"GitHub minutes, {owner}", minutes(owner)) for owner in sys.argv[1:]],
+    ("Server", server), ("Mail", mcp("crabox", "overview", mail)), ("MacBook", macbook),
+    ("Harbor", mcp("harbor", "projects_list", lambda found: (READY, f"answers, {len(found['data'])} projects", ""))),
+    ("Postslop", mcp("postslop", "postslop_accounts", social)),
+]
+
+
+def safely(check):
+    try:
+        return check()
+    except Stop as stop:
+        return BLOCKED, str(stop), "see the message"
+    except Exception as error:  # A broken check must not hide the others.
+        return UNKNOWN, f"the check failed: {type(error).__name__}: {error}", "run it again"
+
+
+end = time.time() + 50
+pool = ThreadPoolExecutor(len(CHECKS))
+jobs = [(name, pool.submit(safely, check)) for name, check in CHECKS]
+if len(sys.argv) == 1:
+    jobs.append(("GitHub minutes", pool.submit(lambda: (UNKNOWN, "no owner named", "app-publish ready <owner or organization>"))))
+blocked = 0
+for name, job in jobs:
+    try:
+        state, detail, step = job.result(max(0.1, end - time.time()))
+    except TimeoutError:
+        state, detail, step = UNKNOWN, "no answer in time", "run it again"
+    blocked += state == BLOCKED
+    print(f"{state:8}{name}: {' '.join(detail.split())[:300]}" + (f"\n        next: {step}" if step else ""))
+print(f"\n{blocked} blocked." if blocked else "\nNothing is blocked.")
+sys.stdout.flush()
+os._exit(1 if blocked else 0)  # Don't wait for a check that hangs.

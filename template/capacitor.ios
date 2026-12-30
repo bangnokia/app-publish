@@ -1,6 +1,8 @@
       node: '24'
       ipa: build/ios/*.ipa
       # ExportOptions.plist names the App Store profile and the team.
+      # To build without any key beside the app's code, archive with CODE_SIGNING_ALLOWED=NO, drop the export,
+      # and replace "ipa" with: unsigned: build/App.xcarchive
       build: |
         corepack enable && pnpm install --frozen-lockfile
         pnpm build && pnpm exec cap sync ios

@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Sends a build for review, watches it, releases it, and sets up data safety and plans.
+
+  app-publish submit apple <app-id> --version V --build N [--subscriptions a,b|none] [--yes]
+  app-publish submit google <app-id> --build CODE [--track production] [--rollout 0.2] [--yes]
+  app-publish watch apple <app-id> --version V [--build N] [--wait MINUTES]
+  app-publish watch google <app-id> --build CODE [--track production] [--wait MINUTES]
+  app-publish release apple <app-id> --version V --build N [--yes]
+  app-publish release google <app-id> --build CODE [--track production] [--yes]
+  app-publish data-safety <app-id> <answers.csv> [--yes]
+  app-publish plans apple|google <app-id> <plans.json> [--yes]
+
+Without --yes a command only reads and prints what it would change. Running one twice is safe.
+watch exits 0 when the build is uploaded, approved or released, 1 when refused, 2 when still in review.
+"""
+import argparse, csv, hashlib, io, json, re, sys, time
+from decimal import Decimal
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import stores
+from stores import Stop, confirm, state_of
+
+APPLE_STATES = {
+    "PREPARE_FOR_SUBMISSION": "uploaded", "READY_FOR_REVIEW": "uploaded", "DEVELOPER_REJECTED": "uploaded",
+    "WAITING_FOR_REVIEW": "in review", "IN_REVIEW": "in review", "WAITING_FOR_EXPORT_COMPLIANCE": "in review",
+    "ACCEPTED": "approved", "PENDING_DEVELOPER_RELEASE": "approved", "PENDING_APPLE_RELEASE": "approved",
+    "PROCESSING_FOR_DISTRIBUTION": "approved", "PROCESSING_FOR_APP_STORE": "approved",
+    "REJECTED": "refused", "METADATA_REJECTED": "refused", "INVALID_BINARY": "refused",
+    "READY_FOR_DISTRIBUTION": "released", "READY_FOR_SALE": "released",
+}
+GOOGLE_STATES = {"DRAFT": "uploaded", "NOT_SENT_FOR_REVIEW": "uploaded", "IN_REVIEW": "in review", "QUEUED": "in review",
+                 "APPROVED_NOT_PUBLISHED": "approved", "NOT_APPROVED": "refused", "PUBLISHED": "released"}
+EXITS = {"refused": 1, "in review": 2}
+TRACKS = ("internal", "alpha", "beta", "production")
+UNSENT = ("PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "REJECTED", "DEVELOPER_REJECTED")
+PERIODS = {"P1W": "ONE_WEEK", "P1M": "ONE_MONTH", "P2M": "TWO_MONTHS", "P3M": "THREE_MONTHS", "P6M": "SIX_MONTHS", "P1Y": "ONE_YEAR"}
+
+
+# ---------- Apple ----------
+
+def apple_subscriptions(apple, app):
+    """Subscription groups of an app, and its subscriptions by product ID."""
+    groups, included = apple.pages(f"v1/apps/{app['id']}/subscriptionGroups", include="subscriptions", limit=50)
+    found = {}
+    for group in groups:
+        for ref in group["relationships"]["subscriptions"].get("data", []):
+            item = next(i for i in included if i["type"] == "subscriptions" and i["id"] == ref["id"])
+            found[item["attributes"]["productId"]] = {**item, "group": group}
+    return groups, found
+
+
+def apple_target(apple, args):
+    app = apple.app(args.app_id)
+    version = apple.version(app, args.version)
+    if not version:
+        raise Stop(f"App Store Connect has no iPhone version {args.version} for {args.app_id}. store-listing creates it.")
+    return app, version, apple.first(f"v1/appStoreVersions/{version['id']}/build")
+
+
+def submit_apple(args):
+    apple = stores.Apple()
+    app, version, attached = apple_target(apple, args)
+    build, state = apple.build(app, args.version, args.build), state_of(version)
+    same = attached and attached["id"] == build["id"]
+    if APPLE_STATES.get(state) != "uploaded":
+        if same and APPLE_STATES.get(state) in ("in review", "approved", "released"):
+            print(f"Version {args.version} with build {args.build} is already {APPLE_STATES[state]} ({state}). Nothing to send.")
+            return
+        raise Stop(f"Version {args.version} is {state} with build {attached['attributes']['version'] if attached else 'none'}. It can't be sent now.")
+    plan = [] if same else [f"attach build {args.build} to version {args.version}"
+                            + (f", replacing build {attached['attributes']['version']}" if attached else "")]
+
+    _, subscriptions = apple_subscriptions(apple, app)
+    waiting = sorted(name for name, s in subscriptions.items() if s["attributes"]["state"] == "READY_TO_SUBMIT")
+    if args.subscriptions is None:
+        if waiting:
+            raise Stop(f"These subscriptions have never been reviewed: {', '.join(waiting)}. Add --subscriptions {','.join(waiting)} or --subscriptions none.")
+        names = []
+    else:
+        names = [] if args.subscriptions == "none" else args.subscriptions.split(",")
+    items, groups = [], {}
+    for name in names:
+        if name not in subscriptions:
+            raise Stop(f"No subscription {name}. The app has: {', '.join(sorted(subscriptions)) or 'none'}")
+        subscription = subscriptions[name]
+        state = subscription["attributes"]["state"]
+        if state == "MISSING_METADATA":
+            raise Stop(f"Subscription {name} isn't complete. It needs a name, a price in every country and a review picture: app-publish plans.")
+        if state not in ("READY_TO_SUBMIT", "REJECTED", "DEVELOPER_ACTION_NEEDED"):
+            print(f"Subscription {name} is {state}: not sent again.")
+            continue
+        unsent = [v for v in apple.get(f"v1/subscriptions/{subscription['id']}/versions") if v["attributes"]["state"] in UNSENT]
+        items.append((f"subscription {name}", "subscriptionVersion", "subscriptionVersions", "subscription", subscription["id"], unsent))
+        groups[subscription["group"]["id"]] = subscription["group"]
+    for group in groups.values():
+        versions = apple.get(f"v1/subscriptionGroups/{group['id']}/versions")
+        unsent = [v for v in versions if v["attributes"]["state"] in UNSENT]
+        if unsent or not versions:
+            items.insert(0, (f"subscription group {group['attributes']['referenceName']}", "subscriptionGroupVersion",
+                             "subscriptionGroupVersions", "subscriptionGroup", group["id"], unsent))
+
+    submissions = apple.get("v1/reviewSubmissions", **{"filter[app]": app["id"], "filter[platform]": "IOS",
+                            "filter[state]": "READY_FOR_REVIEW,WAITING_FOR_REVIEW,IN_REVIEW,UNRESOLVED_ISSUES"})
+    busy = [s for s in submissions if s["attributes"]["state"] in ("WAITING_FOR_REVIEW", "IN_REVIEW")]
+    if busy:
+        raise Stop(f"Another submission of this app is {busy[0]['attributes']['state']}. Wait for it or cancel it in App Store Connect.")
+    if len(submissions) > 1:
+        raise Stop(f"{len(submissions)} unsent submissions are open. Remove the extra ones in App Store Connect.")
+    submission, inside = (submissions[0] if submissions else None), set()
+    if submission:
+        for item in apple.get(f"v1/reviewSubmissions/{submission['id']}/items", limit=200):
+            inside |= {r["data"]["id"] for r in item["relationships"].values() if r.get("data")}
+    plan.append(f"use the open review submission ({submission['attributes']['state']})" if submission else "open a review submission")
+    if version["id"] not in inside:
+        plan.append(f"add version {args.version} with build {args.build}")
+    plan += [f"add {label}" for label, *_, unsent in items if not (unsent and unsent[-1]["id"] in inside)]
+    plan.append("send it to App Review")
+    if not confirm(args.yes, plan):
+        return
+
+    if not same:
+        apple.send("PATCH", f"v1/appStoreVersions/{version['id']}/relationships/build", "builds", build["id"])
+    if not submission:
+        submission = apple.send("POST", "v1/reviewSubmissions", "reviewSubmissions", attributes={"platform": "IOS"}, app=("apps", app["id"]))
+    link = ("reviewSubmissions", submission["id"])
+    if version["id"] not in inside:
+        apple.send("POST", "v1/reviewSubmissionItems", "reviewSubmissionItems", reviewSubmission=link, appStoreVersion=("appStoreVersions", version["id"]))
+    for label, relation, kind, parent, parent_id, unsent in items:
+        if unsent and unsent[-1]["id"] in inside:
+            continue
+        ready = unsent[-1] if unsent else apple.send("POST", f"v1/{kind}", kind, **{parent: (parent + "s", parent_id)})
+        apple.send("POST", "v1/reviewSubmissionItems", "reviewSubmissionItems", reviewSubmission=link, **{relation: (kind, ready["id"])})
+    apple.send("PATCH", f"v1/reviewSubmissions/{submission['id']}", "reviewSubmissions", submission["id"], {"submitted": True})
+    print(f"Sent. Follow it: app-publish watch apple {args.app_id} --version {args.version} --build {args.build}")
+
+
+def watch_apple(args):
+    apple = stores.Apple()
+    app, version, attached = apple_target(apple, args)
+    state, number = state_of(version), attached["attributes"]["version"] if attached else "none"
+    if args.build and number != args.build:
+        raise Stop(f"Version {args.version} carries build {number}, not {args.build}")
+    simple = APPLE_STATES.get(state, "unknown")
+    if simple == "uploaded" and not attached:
+        simple = "not uploaded"
+    print(f"App Store {args.app_id} version {args.version} build {number}: {simple} ({state})")
+    submissions = apple.get("v1/reviewSubmissions", **{"filter[app]": app["id"], "filter[platform]": "IOS", "limit": 20})
+    open_ = [s for s in submissions if s["attributes"]["state"] != "COMPLETE"]
+    for submission in open_:
+        about = submission["attributes"]
+        print(f"  review submission: {about['state']}" + (f", sent {about['submittedDate'][:10]}" if about.get("submittedDate") else ""))
+        if about["state"] == "UNRESOLVED_ISSUES":
+            simple = "refused"
+    for name, subscription in sorted(apple_subscriptions(apple, app)[1].items()):
+        print(f"  subscription {name}: {subscription['attributes']['state']}")
+    print("  next: " + {
+        "not uploaded": "upload a build with the Publish workflow, then app-publish submit",
+        "uploaded": f"app-publish submit apple {args.app_id} --version {args.version} --build <build>",
+        "in review": "wait for Apple",
+        "approved": f"app-publish release apple {args.app_id} --version {args.version} --build {number}"
+                    if state == "PENDING_DEVELOPER_RELEASE" else "Apple is publishing it",
+        "refused": "read Apple's reason in App Store Connect, App Review, or in the mail. The API doesn't carry it. Fix, then submit again",
+        "released": "check the public page and a purchase",
+    }.get(simple, "look in App Store Connect"))
+    return simple
+
+
+def release_apple(args):
+    apple = stores.Apple()
+    app, version, attached = apple_target(apple, args)
+    state, number = state_of(version), attached["attributes"]["version"] if attached else "none"
+    if number != args.build:
+        raise Stop(f"Version {args.version} carries build {number}, not {args.build}")
+    if APPLE_STATES.get(state) == "released" or state in ("PENDING_APPLE_RELEASE", "PROCESSING_FOR_DISTRIBUTION"):
+        print(f"Version {args.version} is already {state}. Nothing to release.")
+        return
+    if state != "PENDING_DEVELOPER_RELEASE":
+        raise Stop(f"Version {args.version} is {state}, not approved and waiting for release")
+    if confirm(args.yes, [f"release version {args.version} with build {args.build} on the App Store"]):
+        apple.send("POST", "v1/appStoreVersionReleaseRequests", "appStoreVersionReleaseRequests", appStoreVersion=("appStoreVersions", version["id"]))
+        print("Released. It can take a day to show everywhere.")
+
+
+# ---------- Google ----------
+
+def google_releases(google, code, first):
+    """Where a version code is: {track: state}, read without opening an edit.
+
+    Google allows few of these calls a minute, so it looks at the named track and goes on only until the build is found.
+    """
+    found = {}
+    for track in dict.fromkeys((first, *TRACKS)):
+        try:
+            releases = google.get(f"tracks/{track}/releases").get("releases", [])
+        except Stop as stop:
+            if "quota" in str(stop).lower():
+                raise Stop(f"{stop}\nGoogle allows only a few of these reads. Wait and try again; Play Console shows the same state.") from None
+            raise
+        for release in releases:
+            if any(a.get("versionCode") == code for a in release.get("activeArtifacts", [])):
+                found[track] = release["releaseLifecycleState"].replace("RELEASE_LIFECYCLE_STATE_", "")
+        if found:
+            break
+    return found
+
+
+def submit_google(args):
+    google, code = stores.Google(args.app_id), int(args.build)
+    if args.rollout is not None and not 0 < args.rollout < 1:
+        raise Stop("--rollout is a share of users between 0 and 1, such as 0.2")
+    where = google_releases(google, code, args.track)
+    if not where:
+        raise Stop(f"Version code {code} is in no release on Google Play. Upload it with the Publish workflow first.")
+    state = where.get(args.track)
+    if GOOGLE_STATES.get(state) in ("in review", "approved", "released"):
+        print(f"Version code {code} on {args.track} is already {GOOGLE_STATES[state]} ({state}). Nothing to send.")
+        return
+    share = f"to {args.rollout:.0%} of users" if args.rollout else "to everyone"
+    plan = [f"put version code {code} on the {args.track} track {share}, in place of its current release",
+            "send it to Google for review. It goes public when approved, unless managed publishing holds it"]
+    if not confirm(args.yes, plan):
+        return
+
+    def change(edit):
+        if not any(b["versionCode"] == code for b in google.get(edit + "/bundles").get("bundles", [])):
+            raise Stop(f"Google Play has no bundle with version code {code}")
+        release = {"versionCodes": [str(code)], "status": "inProgress" if args.rollout else "completed"}
+        if args.rollout:
+            release["userFraction"] = args.rollout
+        # Keep the name and notes this build was uploaded with.
+        for track in dict.fromkeys((args.track, *where)):
+            old = next((r for r in google.get(f"{edit}/tracks/{track}").get("releases", []) if str(code) in r.get("versionCodes", [])), None)
+            if old:
+                release.update({k: old[k] for k in ("name", "releaseNotes") if k in old})
+                break
+        google.call("PUT", f"{edit}/tracks/{args.track}", {"track": args.track, "releases": [release]})
+
+    google.edit(change)
+    print(f"Sent. Follow it: app-publish watch google {args.app_id} --build {code} --track {args.track}")
+
+
+def watch_google(args):
+    google, code = stores.Google(args.app_id), int(args.build)
+    where = google_releases(google, code, args.track)
+    state = where.get(args.track)
+    simple = GOOGLE_STATES.get(state, "unknown") if state else "not on this track"
+    print(f"Google Play {args.app_id} version code {code} on {args.track}: {simple}" + (f" ({state})" if state else ""))
+    for track, other in where.items():
+        if track != args.track:
+            print(f"  found on {track} instead: {GOOGLE_STATES.get(other, 'unknown')} ({other})")
+    for subscription in google.get("subscriptions").get("subscriptions", []):
+        plans = ", ".join(f"{b['basePlanId']} {b.get('state', '')}" for b in subscription.get("basePlans", []))
+        print(f"  subscription {subscription['productId']}: {plans}")
+    print("  next: " + {
+        "not on this track": f"app-publish submit google {args.app_id} --build {code} --track {args.track}" if where
+                             else "upload it with the Publish workflow",
+        "uploaded": f"app-publish submit google {args.app_id} --build {code} --track {args.track}",
+        "in review": "wait for Google",
+        "approved": "managed publishing holds it. The API can't publish it: Play Console, Publishing overview, Publish changes",
+        "refused": "read Google's reason in Play Console, Publishing overview, or in the mail. The API doesn't carry it. Fix, then submit again",
+        "released": "check the public page and a purchase",
+    }.get(simple, "look in Play Console"))
+    return simple
+
+
+def release_google(args):
+    google, code = stores.Google(args.app_id), int(args.build)
+    state = google_releases(google, code, args.track).get(args.track)
+    if state == "APPROVED_NOT_PUBLISHED":
+        raise Stop("Approved, but managed publishing holds it and the API can't publish it: Play Console, Publishing overview, Publish changes.")
+    if state != "PUBLISHED":
+        raise Stop(f"Version code {code} on {args.track} is {state or 'missing'}, not approved")
+    if not confirm(args.yes, [f"if version code {code} on {args.track} reaches only a share of users, give it to everyone"]):
+        return
+
+    def change(edit):
+        track = google.get(f"{edit}/tracks/{args.track}")
+        release = next((r for r in track.get("releases", []) if str(code) in r.get("versionCodes", [])), None)
+        if not release or release.get("status") not in ("inProgress", "halted"):
+            raise Stop(f"Version code {code} is already with everyone on {args.track}. Nothing to release.")
+        release.pop("userFraction", None)
+        release["status"] = "completed"
+        google.call("PUT", f"{edit}/tracks/{args.track}", {"track": args.track, "releases": [release]})
+
+    google.edit(change)
+    print("Released to everyone.")
+
+
+def data_safety(args):
+    try:
+        text = Path(args.file).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as error:
+        raise Stop(f"Can't read {args.file}: {error}")
+    rows = list(csv.reader(io.StringIO(text)))
+    need = ["Question ID (machine readable)", "Response ID (machine readable)", "Response value"]
+    if not rows or any(column not in rows[0] for column in need):
+        raise Stop(f"{args.file} isn't a data safety file. Export one from Play Console, App content, Data safety. Its first line names: {', '.join(need)}")
+    value = rows[0].index("Response value")
+    if any(len(row) != len(rows[0]) for row in rows[1:]):
+        raise Stop(f"{args.file} has lines with a different number of columns than its first line")
+    answers = sum(1 for row in rows[1:] if row[value].strip())
+    if not answers:
+        raise Stop(f"{args.file} answers nothing")
+    google = stores.Google(args.app_id)
+    plan = [f"replace the data safety answers of {args.app_id} with {args.file} ({answers} answers). Google has no call to read the current ones"]
+    if confirm(args.yes, plan):
+        google.call("POST", "dataSafety", {"safetyLabels": text})
+        print("Data safety saved. Google reviews it with the next release.")
+
+
+# ---------- plans ----------
+
+def read_plans(file, store):
+    try:
+        found = json.loads(Path(file).read_text())
+    except (OSError, ValueError) as error:
+        raise Stop(f"Can't read {file}: {error}")
+    wrong, plans = [], []
+    for key in ("locale", "group"):
+        if not isinstance(found.get(key), str) or not found[key]:
+            wrong.append(f"{key} is missing")
+    for plan in found.get("plans") or []:
+        plan = {**plan, **plan.get(store, {})}
+        name = plan.get("id", "?")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_.]*", str(name)):
+            wrong.append(f"{name}: id may hold a-z, 0-9, _ and .")
+        if plan.get("period") not in PERIODS:
+            wrong.append(f"{name}: period is one of {', '.join(PERIODS)}")
+        if not re.fullmatch(r"\d+\.\d\d", str(plan.get("usd"))) or Decimal(plan["usd"]) <= 0:
+            wrong.append(f"{name}: usd is a price in quotes, such as \"4.99\"")
+        limits = {"name": 30, "description": 55} if store == "apple" else {"name": 55, "description": 80}
+        for key, limit in limits.items():
+            if not isinstance(plan.get(key), str) or not 0 < len(plan[key]) <= limit:
+                wrong.append(f"{name}: {key} needs 1 to {limit} characters on {store}")
+        if plan.get("reviewPicture") and store == "apple":
+            plan["reviewPicture"] = Path(file).parent / plan["reviewPicture"]
+            try:
+                stores.png(plan["reviewPicture"])
+            except (Stop, OSError) as error:
+                wrong.append(f"{name}: {error}")
+        plans.append(plan)
+    if not plans:
+        wrong.append("plans is empty")
+    if len({p.get("id") for p in plans}) != len(plans):
+        wrong.append("two plans share an id")
+    if wrong:
+        raise Stop(f"{file} is not right:\n  " + "\n  ".join(wrong))
+    return found, plans
+
+
+def money(price):
+    return Decimal(price.get("units", "0")) + Decimal(price.get("nanos", 0)) / 10**9
+
+
+def apple_prices(apple, sub, name, usd, priced):
+    """Apple's price point for each country that has no price yet: the USD one and those Apple matches to it."""
+    points = apple.get(f"v1/subscriptions/{sub}/pricePoints", **{"filter[territory]": "USA", "limit": 200})
+    point = next((p for p in points if Decimal(p["attributes"]["customerPrice"]) == Decimal(usd)), None)
+    if not point:
+        near = sorted(points, key=lambda p: abs(Decimal(p["attributes"]["customerPrice"]) - Decimal(usd)))[:4]
+        raise Stop(f"{name}: Apple has no {usd} USD price. Nearest: {', '.join(sorted(p['attributes']['customerPrice'] for p in near))}")
+    matching = apple.get(f"v1/subscriptionPricePoints/{point['id']}/equalizations", include="territory", limit=200)
+    every = {"USA": point["id"], **{p["relationships"]["territory"]["data"]["id"]: p["id"] for p in matching}}
+    return {territory: price for territory, price in every.items() if territory not in priced}
+
+
+def plans_apple(args):
+    found, plans = read_plans(args.file, "apple")
+    apple = stores.Apple()
+    app = apple.app(args.app_id)
+    groups, subscriptions = apple_subscriptions(apple, app)
+    group = next((g for g in groups if g["attributes"]["referenceName"] == found["group"]), None)
+    plan, work = [] if group else [f"create the subscription group {found['group']}"], []
+    for wanted in plans:
+        name, steps = wanted["id"], {}
+        existing = subscriptions.get(name)
+        if not existing:
+            steps = dict(create=True, words=True, prices=True, sold=True, picture=bool(wanted.get("reviewPicture")))
+        else:
+            if existing["group"]["attributes"]["referenceName"] != found["group"]:
+                raise Stop(f"{name} exists in the group {existing['group']['attributes']['referenceName']}, not {found['group']}")
+            if existing["attributes"]["subscriptionPeriod"] != PERIODS[wanted["period"]]:
+                print(f"{name}: the store has {existing['attributes']['subscriptionPeriod']}, the file {wanted['period']}. Not changed.")
+            sub = existing["id"]
+            steps["words"] = not any(w["attributes"]["locale"] == found["locale"] for w in apple.get(f"v1/subscriptions/{sub}/subscriptionLocalizations"))
+            prices, points = apple.pages(f"v1/subscriptions/{sub}/prices", include="territory,subscriptionPricePoint", limit=200)
+            priced = {p["relationships"]["territory"]["data"]["id"]: p["relationships"]["subscriptionPricePoint"]["data"]["id"] for p in prices}
+            home = next((i["attributes"]["customerPrice"] for i in points if i["id"] == priced.get("USA")), None)
+            if home is not None and Decimal(home) != Decimal(wanted["usd"]):
+                print(f"{name}: the store sells it for {home} USD, the file says {wanted['usd']}. Prices are never changed here.")
+            else:
+                steps["prices"] = apple_prices(apple, sub, name, wanted["usd"], priced)
+            steps["sold"] = not apple.first(f"v1/subscriptions/{sub}/subscriptionAvailability")
+            steps["picture"] = bool(wanted.get("reviewPicture")) and not apple.first(f"v1/subscriptions/{sub}/appStoreReviewScreenshot")
+        if steps.get("create"):
+            plan.append(f"create {name}: {wanted['name']}, {wanted['period']}")
+        if steps.get("words"):
+            plan.append(f"{name}: add its {found['locale']} name and description")
+        if steps.get("prices") is True:
+            plan.append(f"{name}: set {wanted['usd']} USD and Apple's matching price in every other country")
+        elif steps.get("prices"):
+            plan.append(f"{name}: add Apple's price matching {wanted['usd']} USD in the {len(steps['prices'])} countries that have none")
+        if steps.get("sold"):
+            plan.append(f"{name}: sell it in every country")
+        if steps.get("picture"):
+            plan.append(f"{name}: add its review picture")
+        work.append((wanted, existing, steps))
+    if not confirm(args.yes, plan):
+        return
+
+    if not group:
+        group = apple.send("POST", "v1/subscriptionGroups", "subscriptionGroups", attributes={"referenceName": found["group"]}, app=("apps", app["id"]))
+        apple.send("POST", "v1/subscriptionGroupLocalizations", "subscriptionGroupLocalizations",
+                   attributes={"name": found["group"][:75], "locale": found["locale"]}, subscriptionGroup=("subscriptionGroups", group["id"]))
+    territories = None
+    for wanted, existing, steps in work:
+        name = wanted["id"]
+        if steps.get("create"):
+            existing = apple.send("POST", "v1/subscriptions", "subscriptions", attributes={
+                "name": wanted["name"], "productId": name, "subscriptionPeriod": PERIODS[wanted["period"]], "groupLevel": wanted.get("level", 1),
+                **({"reviewNote": wanted["reviewNote"]} if wanted.get("reviewNote") else {})}, group=("subscriptionGroups", group["id"]))
+        link = ("subscriptions", existing["id"])
+        if steps.get("words"):
+            apple.send("POST", "v1/subscriptionLocalizations", "subscriptionLocalizations", subscription=link,
+                       attributes={"name": wanted["name"], "locale": found["locale"], "description": wanted["description"]})
+        if steps.get("prices"):
+            todo = apple_prices(apple, existing["id"], name, wanted["usd"], {}) if steps["prices"] is True else steps["prices"]
+            for territory, price in todo.items():
+                apple.send("POST", "v1/subscriptionPrices", "subscriptionPrices", subscription=link,
+                           territory=("territories", territory), subscriptionPricePoint=("subscriptionPricePoints", price))
+            print(f"{name}: priced in {len(todo)} more countries")
+        if steps.get("sold"):
+            territories = territories or [("territories", t["id"]) for t in apple.get("v1/territories", limit=200)]
+            apple.send("POST", "v1/subscriptionAvailabilities", "subscriptionAvailabilities", attributes={"availableInNewTerritories": True},
+                       subscription=link, availableTerritories=territories)
+        if steps.get("picture"):
+            data = wanted["reviewPicture"].read_bytes()
+            shot = apple.send("POST", "v1/subscriptionAppStoreReviewScreenshots", "subscriptionAppStoreReviewScreenshots", subscription=link,
+                              attributes={"fileName": wanted["reviewPicture"].name, "fileSize": len(data)})
+            apple.upload(shot["attributes"]["uploadOperations"], data)
+            apple.send("PATCH", f"v1/subscriptionAppStoreReviewScreenshots/{shot['id']}", "subscriptionAppStoreReviewScreenshots", shot["id"],
+                       {"uploaded": True, "sourceFileChecksum": hashlib.md5(data).hexdigest()})
+        print(f"{name}: done")
+    print("Plans saved. New ones go to review with: app-publish submit apple ... --subscriptions")
+
+
+def plans_google(args):
+    found, plans = read_plans(args.file, "google")
+    google = stores.Google(args.app_id)
+    existing, page = {}, {}
+    while True:
+        page = google.get("subscriptions", **({"pageToken": page["nextPageToken"]} if page.get("nextPageToken") else {}))
+        existing.update({s["productId"]: s for s in page.get("subscriptions", [])})
+        if not page.get("nextPageToken"):
+            break
+    plan, work = [], []
+    for wanted in plans:
+        name, base = wanted["id"], wanted.get("basePlan", "standard")
+        subscription = existing.get(name)
+        if not subscription:
+            units, cents = wanted["usd"].split(".")
+            prices = google.call("POST", "pricing:convertRegionPrices", {"price": {"currencyCode": "USD", "units": units, "nanos": int(cents) * 10**7}}, reads=True)
+            plan.append(f"create {name} with the base plan {base}: {wanted['name']}, {wanted['period']}, {wanted['usd']} USD "
+                        f"and Google's matching price in {len(prices['convertedRegionPrices'])} countries, then make it active")
+            work.append((wanted, base, prices))
+            continue
+        current = next((b for b in subscription.get("basePlans", []) if b["basePlanId"] == base), None)
+        if not current:
+            raise Stop(f"{name} exists without the base plan {base}. Adding one to a live subscription is left to Play Console, so existing prices stay untouched.")
+        home = next((money(r["price"]) for r in current.get("regionalConfigs", []) if r["regionCode"] == "US"), None)
+        if home != Decimal(wanted["usd"]):
+            print(f"{name}: the store sells it for {home} USD, the file says {wanted['usd']}. Prices are never changed here.")
+        if current.get("state") == "DRAFT":
+            plan.append(f"{name}: make the base plan {base} active")
+            work.append((wanted, base, None))
+    if not confirm(args.yes, plan):
+        return
+    for wanted, base, prices in work:
+        name = wanted["id"]
+        if prices:
+            other = prices["convertedOtherRegionsPrice"]
+            body = {
+                "packageName": args.app_id, "productId": name,
+                "listings": [{"languageCode": found["locale"], "title": wanted["name"], "description": wanted["description"]}],
+                "basePlans": [{
+                    "basePlanId": base,
+                    "autoRenewingBasePlanType": {"billingPeriodDuration": wanted["period"], "gracePeriodDuration": "P3D",
+                                                 "resubscribeState": "RESUBSCRIBE_STATE_ACTIVE", "legacyCompatible": True,
+                                                 "prorationMode": "SUBSCRIPTION_PRORATION_MODE_CHARGE_ON_NEXT_BILLING_DATE"},
+                    "regionalConfigs": [{"regionCode": code, "price": p["price"], "newSubscriberAvailability": True}
+                                        for code, p in sorted(prices["convertedRegionPrices"].items())],
+                    "otherRegionsConfig": {"usdPrice": other["usdPrice"], "eurPrice": other["eurPrice"], "newSubscriberAvailability": True},
+                }],
+            }
+            if found.get("eeaWithdrawalRight"):
+                body["taxAndComplianceSettings"] = {"eeaWithdrawalRightType": found["eeaWithdrawalRight"]}
+            google.call("POST", "subscriptions", body, **{"productId": name, "regionsVersion.version": prices["regionVersion"]["version"]})
+        google.call("POST", f"subscriptions/{name}/basePlans/{base}:activate", {"packageName": args.app_id, "productId": name, "basePlanId": base})
+        print(f"{name}: done")
+    print("Plans saved.")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="app-publish", usage=__doc__)
+    parser.add_argument("command", choices=["submit", "watch", "release", "data-safety", "plans"])
+    parser.add_argument("rest", nargs="+")
+    parser.add_argument("--version")
+    parser.add_argument("--build")
+    parser.add_argument("--subscriptions")
+    parser.add_argument("--track", default="production", choices=TRACKS)
+    parser.add_argument("--rollout", type=float)
+    parser.add_argument("--wait", type=float, default=0, metavar="MINUTES")
+    parser.add_argument("--yes", action="store_true")
+    args = parser.parse_args()
+    if args.command == "data-safety":
+        args.rest.insert(0, "google")
+    if args.rest[0] not in ("apple", "google") or len(args.rest) != (3 if args.command in ("data-safety", "plans") else 2):
+        parser.error("see the usage above")
+    store, args.app_id = args.rest[:2]
+    args.file = args.rest[2] if len(args.rest) > 2 else None
+    if not re.fullmatch(r"[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+", args.app_id):
+        parser.error(f"not an app ID: {args.app_id}")
+    if args.command in ("submit", "watch", "release"):
+        # The build is always named. Nothing here picks the newest one.
+        if store == "apple" and not args.version:
+            parser.error("--version is needed for apple")
+        if not args.build and (store == "google" or args.command != "watch"):
+            parser.error("--build is needed: the build number on apple, the version code on google")
+        if store == "google" and not args.build.isdigit():
+            parser.error("--build is the version code on google, a whole number")
+    action = globals()[f"{args.command.replace('-', '_')}_{store}" if args.command != "data-safety" else "data_safety"]
+    if args.command != "watch":
+        return action(args)
+    end = time.time() + args.wait * 60
+    while True:
+        simple = action(args)
+        if simple != "in review" or time.time() >= end:
+            sys.exit(EXITS.get(simple, 0))
+        time.sleep(min(600 if store == "google" else 120, max(1, end - time.time())))  # Google allows few reads
+
+
+stores.run(main)
