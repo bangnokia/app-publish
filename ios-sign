@@ -4,7 +4,10 @@
 # The app may do what its profile allows: the capabilities switched on for its app ID.
 set -euo pipefail
 umask 077
-[ $# = 2 ] && [ -d "$1" ] || { echo "Usage: ios-sign <App.app> <out.ipa>" >&2; exit 2; }
+if [ $# != 2 ] || [ ! -d "$1" ]; then
+  echo "Usage: ios-sign <App.app> <out.ipa>" >&2
+  exit 2
+fi
 app=$1 out=$2
 fail() { echo "ios-sign: $*" >&2; exit 1; }
 work=$(mktemp -d)

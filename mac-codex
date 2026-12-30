@@ -3,8 +3,10 @@
 # mac-codex <name> <prompt file> [minutes]. Prints the final report.
 # The job is stopped after its time limit, 30 minutes unless you give another or set MAC_CODEX_MINUTES. Then it exits 124.
 set -euo pipefail
-[ $# -ge 2 ] && [ $# -le 3 ] && [[ $1 =~ ^[A-Za-z0-9._-]+$ ]] && [ -f "$2" ] ||
-  { echo "Usage: mac-codex <name of letters, digits, . _ -> <prompt file> [minutes]" >&2; exit 2; }
+if [ $# -lt 2 ] || [ $# -gt 3 ] || [[ ! $1 =~ ^[A-Za-z0-9._-]+$ ]] || [ ! -f "$2" ]; then
+  echo "Usage: mac-codex <name of letters, digits, . _ -> <prompt file> [minutes]" >&2
+  exit 2
+fi
 minutes=${3:-${MAC_CODEX_MINUTES:-30}}
 [[ $minutes =~ ^[1-9][0-9]*$ ]] || { echo "mac-codex: the time limit is a whole number of minutes" >&2; exit 2; }
 limit=${MAC_CODEX_SECONDS:-$((minutes * 60))} # MAC_CODEX_SECONDS and MAC_CODEX_POLL are for the tests.

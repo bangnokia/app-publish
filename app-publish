@@ -99,7 +99,7 @@ case $command in
       [ $# = 2 ] || [ "$platform" = "$3" ] || [ "$platform" = optional ] || continue
       [ -s "$file" ] && state=ready || state=MISSING
       [ "$platform$state" = optionalMISSING ] && state=unused
-      [ $state != MISSING ] || missing=$((missing + 1))
+      [ "$state" != MISSING ] || missing=$((missing + 1))
       printf '%-9s %-8s %-31s %s\n' "$state" "$platform" "$name" "$file"
     done < <(list)
     [ $missing = 0 ] || fail "$missing missing. See README.md for where each one comes from."
